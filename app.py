@@ -1,179 +1,400 @@
-import duckdb
-import numpy as np
+"""Zippto Night Owl – GenAI Analytics Platform (6-Page SaaS Dashboard)."""
+
+import sys
+from pathlib import Path
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
-from pathlib import Path
 
-st.set_page_config(page_title="Zippto Night Owl | Analytics Dashboard", page_icon="🦉", layout="wide")
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-DB_PATH = Path(__file__).parent / "zippto.duckdb"
+from src.database import get_connection
+from src.cleaning import get_data_quality_report
+from src.metrics import (
+    get_city_night_economics,
+    get_hourly_economics,
+    get_night_window_metadata,
+    get_store_economics,
+    get_unit_economics_by_band,
+)
+from src.analytics import (
+    get_customer_intelligence,
+    get_night_demand_forecast,
+    get_twelve_questions,
+)
+from src.experiment import run_experiment_analysis
+from genai.assistant import ask_business_analyst
+
+st.set_page_config(
+    page_title="Zippto Night Owl | GenAI Analytics",
+    page_icon="🦉",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# Premium Dark Navy SaaS Styling
+st.markdown(
+    """
+    <style>
+    .stApp { background-color: #0B1120; color: #F8FAFC; }
+    div[data-testid="stMetric"] {
+        background: linear-gradient(145deg, #111827, #162033);
+        border: 1px solid #1E293B;
+        border-radius: 12px;
+        padding: 14px 18px;
+        box-shadow: 0 4px 14px rgba(0,0,0,0.25);
+    }
+    div[data-testid="stMetricLabel"] { color: #94A3B8; font-size: 0.85rem; }
+    div[data-testid="stMetricValue"] { color: #F8FAFC; font-weight: 700; }
+    .insight-card {
+        background-color: #111827;
+        border-left: 4px solid #2DD4BF;
+        border-radius: 8px;
+        padding: 14px 18px;
+        margin: 8px 0;
+        border-top: 1px solid #1E293B;
+        border-right: 1px solid #1E293B;
+        border-bottom: 1px solid #1E293B;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 
 @st.cache_resource
-def get_conn():
-    return duckdb.connect(str(DB_PATH), read_only=True)
+def init_db():
+    return get_connection(read_only=True)
 
-con = get_conn()
 
-st.title("🦉 Zippto Night Owl: Late-Night Delivery Analytics")
-st.caption("India AI Open 2026 · Data Analyst (Gen AI) Build · Cleaned Dataset (316,981 Delivered Orders)")
+con = init_db()
 
-# Sidebar Filters
-st.sidebar.header("Filters")
-cities = ["All"] + [r[0] for r in con.execute("SELECT DISTINCT city FROM delivered_orders ORDER BY city").fetchall()]
-sel_city = st.sidebar.selectbox("City", cities)
+# Sidebar Navigation & Global Filters
+st.sidebar.title("🦉 Zippto Night Owl")
+st.sidebar.caption("GenAI Analytics Platform · India AI Open")
 
-hour_bands = ["All", "Night", "Day"]
-sel_band = st.sidebar.selectbox("Hour Band (Night = 00:00–04:00 IST)", hour_bands)
-
-since_launch_only = st.sidebar.checkbox("Since Launch Only (Week 9+, >= 28 Sep 2026)", value=True)
-
-exp_groups = ["All", "free_delivery", "control"]
-sel_exp = st.sidebar.selectbox("Experiment Group", exp_groups)
-
-week_range = st.sidebar.slider("Week Range", 1, 16, (9, 16) if since_launch_only else (1, 16))
-
-# Build WHERE clause
-where_clauses = [f"d.week_num BETWEEN {week_range[0]} AND {week_range[1]}"]
-if sel_city != "All":
-    where_clauses.append(f"d.city = '{sel_city}'")
-if sel_band != "All":
-    where_clauses.append(f"d.hour_band = '{sel_band}'")
-if since_launch_only:
-    where_clauses.append("d.since_launch = TRUE")
-if sel_exp != "All":
-    where_clauses.append(f"e.experiment_group = '{sel_exp}'")
-
-where_sql = " AND ".join(where_clauses)
-
-# Fetch filtered summary
-kpi_df = con.execute(f"""
-SELECT
-    COUNT(*) AS orders,
-    ROUND(SUM(d.net_gmv), 2) AS net_gmv,
-    ROUND(AVG(d.gmv), 2) AS aov,
-    ROUND(100.0 * AVG(d.is_on_time), 2) AS on_time_pct,
-    ROUND(AVG(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS var_cm_per_order,
-    COUNT(DISTINCT d.customer_id) AS unique_customers
-FROM delivered_orders d
-LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
-WHERE {where_sql}
-""").df()
-
-repeat_df = con.execute(f"""
-WITH c AS (
-    SELECT d.customer_id, COUNT(*) AS cnt
-    FROM delivered_orders d
-    LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
-    WHERE {where_sql}
-    GROUP BY d.customer_id
+page = st.sidebar.radio(
+    "Navigation",
+    [
+        "1. Executive Overview",
+        "2. Profitability & Unit Economics",
+        "3. Customer Intelligence",
+        "4. A/B Experiment Analysis",
+        "5. Operations Analytics",
+        "6. GenAI Business Analyst",
+    ],
 )
-SELECT ROUND(100.0 * SUM(CASE WHEN cnt >= 2 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2) AS repeat_rate
-FROM c
-""").df()
 
-c1, c2, c3, c4, c5, c6 = st.columns(6)
-c1.metric("Delivered Orders", f"{int(kpi_df['orders'][0]):,}")
-c2.metric("Net GMV", f"₹{kpi_df['net_gmv'][0]:,.0f}")
-c3.metric("AOV (GMV)", f"₹{kpi_df['aov'][0]:,.2f}")
-c4.metric("Var. Margin / Order", f"₹{kpi_df['var_cm_per_order'][0]:,.2f}")
-c5.metric("On-Time %", f"{kpi_df['on_time_pct'][0]:.2f}%")
-c6.metric("Repeat Rate", f"{repeat_df['repeat_rate'][0]:.2f}%")
+st.sidebar.divider()
+st.sidebar.subheader("Global Filters")
 
-tab1, tab2, tab3, tab4 = st.tabs(["📊 Overview & Drill-Down", "🧪 Experiment & Novelty", "📈 Forecast & Halo (Bonus)", "💬 Ask the Data (Bonus)"])
+if st.sidebar.button("↺ Reset Filters", use_container_width=True):
+    st.session_state.clear()
+    st.rerun()
 
-with tab1:
+cities = ["All"] + [
+    r[0] for r in con.execute("SELECT DISTINCT city FROM delivered_orders ORDER BY city").fetchall()
+]
+sel_city = st.sidebar.selectbox("City", cities, key="f_city")
+sel_band = st.sidebar.selectbox("Hour Band (Night = 00:00–04:00 IST)", ["All", "Night", "Day"], key="f_band")
+sel_exp = st.sidebar.selectbox("Experiment Group", ["All", "free_delivery", "control"], key="f_exp")
+since_launch_only = st.sidebar.checkbox("Since Launch Only (Week 9+)", value=True, key="f_launch")
+
+min_d, max_d = con.execute("SELECT MIN(order_date), MAX(order_date) FROM delivered_orders").fetchone()
+default_start = pd.to_datetime("2026-09-28").date() if since_launch_only else min_d
+date_range = st.sidebar.date_input("Date Range", value=(default_start, max_d), min_value=min_d, max_value=max_d)
+week_range = st.sidebar.slider("Week Range", 1, 16, (9, 16) if since_launch_only else (1, 16), key="f_week")
+
+# Build dynamic SQL filter
+clauses = [f"d.week_num BETWEEN {week_range[0]} AND {week_range[1]}"]
+if isinstance(date_range, (list, tuple)) and len(date_range) == 2:
+    clauses.append(f"d.order_date BETWEEN DATE '{date_range[0]}' AND DATE '{date_range[1]}'")
+if sel_city != "All":
+    clauses.append(f"d.city = '{sel_city}'")
+if sel_band != "All":
+    clauses.append(f"d.hour_band = '{sel_band}'")
+if since_launch_only:
+    clauses.append("d.since_launch = TRUE")
+if sel_exp != "All":
+    clauses.append(f"e.experiment_group = '{sel_exp}'")
+where_sql = " AND ".join(clauses)
+
+PLOT_LAYOUT = dict(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(17,24,39,0.6)")
+
+# ==============================================================================
+# PAGE 1: EXECUTIVE OVERVIEW
+# ==============================================================================
+if page == "1. Executive Overview":
+    st.title("Executive Overview")
+    st.caption("High-level business health, Night vs. Day comparison, and the 12 Challenge Questions")
+
+    kpi = con.execute(
+        f"""
+        SELECT
+            COUNT(*) AS orders,
+            COALESCE(SUM(d.net_gmv), 0) AS net_gmv,
+            COALESCE(SUM(d.net_revenue), 0) AS net_rev,
+            COALESCE(SUM(d.net_revenue - d.rider_cost - d.packaging_cost), 0) AS var_cm,
+            COALESCE(AVG(d.gmv), 0) AS aov,
+            COUNT(DISTINCT d.customer_id) AS active_customers
+        FROM delivered_orders d
+        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+        WHERE {where_sql}
+        """
+    ).df().iloc[0]
+
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    c1.metric("Delivered Orders", f"{int(kpi['orders']):,}")
+    c2.metric("Net GMV", f"₹{kpi['net_gmv']:,.0f}")
+    c3.metric("Net Revenue", f"₹{kpi['net_rev']:,.0f}")
+    c4.metric("Variable Margin", f"₹{kpi['var_cm']:,.0f}")
+    c5.metric("AOV (GMV)", f"₹{kpi['aov']:,.2f}")
+    c6.metric("Active Customers", f"{int(kpi['active_customers']):,}")
+
     col1, col2 = st.columns(2)
     with col1:
-        city_df = con.execute(f"""
-        SELECT d.city, COUNT(*) AS orders, ROUND(SUM(d.net_gmv), 2) AS net_gmv,
-               ROUND(AVG(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS var_cm_per_order
-        FROM delivered_orders d
-        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
-        WHERE {where_sql}
-        GROUP BY d.city ORDER BY net_gmv DESC
-        """).df()
-        fig_city = px.bar(city_df, x="city", y="net_gmv", color="var_cm_per_order",
-                          title="Net GMV & Variable Margin/Order by City",
-                          labels={"net_gmv": "Net GMV (₹)", "var_cm_per_order": "Var CM/Order (₹)"})
-        st.plotly_chart(fig_city, use_container_width=True)
+        city_df = con.execute(
+            f"""
+            SELECT d.city, COUNT(*) AS orders, ROUND(SUM(d.net_gmv), 2) AS net_gmv,
+                   ROUND(AVG(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS var_cm_per_order
+            FROM delivered_orders d
+            LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+            WHERE {where_sql}
+            GROUP BY d.city ORDER BY net_gmv DESC
+            """
+        ).df()
+        fig = px.bar(city_df, x="city", y="net_gmv", color="var_cm_per_order",
+                     color_continuous_scale="Teal", title="Net GMV & Variable Margin/Order by City")
+        fig.update_layout(**PLOT_LAYOUT)
+        st.plotly_chart(fig, use_container_width=True)
 
     with col2:
-        wk_df = con.execute(f"""
-        SELECT d.week_num, d.hour_band, COUNT(*) AS orders
-        FROM delivered_orders d
-        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
-        WHERE {where_sql}
-        GROUP BY d.week_num, d.hour_band ORDER BY d.week_num
-        """).df()
-        fig_wk = px.line(wk_df, x="week_num", y="orders", color="hour_band", markers=True,
-                         title="Weekly Order Volume by Hour Band",
-                         labels={"week_num": "Week", "orders": "Delivered Orders"})
-        st.plotly_chart(fig_wk, use_container_width=True)
+        band_df = con.execute(
+            f"""
+            SELECT d.hour_band, COUNT(*) AS orders, ROUND(SUM(d.net_gmv), 2) AS net_gmv,
+                   ROUND(AVG(d.gmv), 2) AS aov, ROUND(100.0 * AVG(d.is_on_time), 2) AS on_time_pct
+            FROM delivered_orders d
+            LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+            WHERE {where_sql}
+            GROUP BY d.hour_band
+            """
+        ).df()
+        fig2 = px.bar(band_df, x="hour_band", y="orders", color="hour_band",
+                      color_discrete_map={"Night": "#38BDF8", "Day": "#2DD4BF"},
+                      title="Night vs. Day Order Volume")
+        fig2.update_layout(**PLOT_LAYOUT)
+        st.plotly_chart(fig2, use_container_width=True)
 
-with tab2:
-    st.subheader("Free Delivery vs. Control (Since Launch, Night Orders)")
-    exp_wk = con.execute("""
-    SELECT d.week_num, e.experiment_group, COUNT(d.order_id) AS orders
-    FROM delivered_orders d
-    JOIN experiment_assignment e ON d.customer_id = e.customer_id
-    WHERE d.since_launch = TRUE AND d.hour_band = 'Night'
-    GROUP BY d.week_num, e.experiment_group ORDER BY d.week_num
-    """).df()
-    piv = exp_wk.pivot(index="week_num", columns="experiment_group", values="orders").reset_index()
-    piv["lift_pct"] = 100.0 * ((piv["free_delivery"] / 21098.0) - (piv["control"] / 20902.0)) / (piv["control"] / 20902.0)
-    fig_nov = px.bar(piv, x="week_num", y="lift_pct", title="Weekly Night Order Lift (%) — Novelty Decay (Weeks 9–16)",
-                     labels={"week_num": "Week", "lift_pct": "Lift (%)"})
-    st.plotly_chart(fig_nov, use_container_width=True)
-    st.info("Key Finding: Lift started at +36.6% in Week 9 and decayed to -0.03% by Week 16, while Variable Margin/Order dropped -41.8% (₹34.43 vs ₹59.13).")
-
-with tab3:
-    col_a, col_b = st.columns(2)
-    with col_a:
-        st.subheader("4-Week Night Demand Forecast (Weeks 17–20)")
-        hist_night = con.execute("""
-        SELECT week_num, COUNT(*) AS orders
-        FROM delivered_orders
-        WHERE since_launch = TRUE AND hour_band = 'Night'
-        GROUP BY week_num ORDER BY week_num
-        """).df()
-        z = np.polyfit(hist_night["week_num"], hist_night["orders"], 1)
-        p = np.poly1d(z)
-        fut_weeks = pd.DataFrame({"week_num": [17, 18, 19, 20], "orders": [int(p(w)) for w in [17, 18, 19, 20]], "type": "Forecast"})
-        hist_night["type"] = "Actual"
-        comb = pd.concat([hist_night, fut_weeks], ignore_index=True)
-        fig_fc = px.line(comb, x="week_num", y="orders", color="type", markers=True,
-                         title="Night Orders: Actual (W9–W16) vs. Linear Forecast (W17–W20)")
-        st.plotly_chart(fig_fc, use_container_width=True)
-
-    with col_b:
-        st.subheader("Do Night Users Order More During the Day?")
-        halo = con.execute("""
-        WITH u AS (
-            SELECT customer_id,
-                   MAX(CASE WHEN hour_band = 'Night' THEN 1 ELSE 0 END) AS is_night_user,
-                   SUM(CASE WHEN hour_band = 'Day' THEN 1 ELSE 0 END) AS day_orders
-            FROM delivered_orders WHERE since_launch = TRUE GROUP BY customer_id
+    if not city_df.empty:
+        top_city = city_df.iloc[0]
+        st.markdown(
+            f"<div class='insight-card'><b>Dynamic Insight:</b> In the selected slice, <b>{top_city['city']}</b> leads Net GMV at <b>₹{top_city['net_gmv']:,.0f}</b> across <b>{int(top_city['orders']):,}</b> orders (Variable Margin: ₹{top_city['var_cm_per_order']:.2f}/order).</div>",
+            unsafe_allow_html=True,
         )
-        SELECT CASE WHEN is_night_user = 1 THEN 'Night-Active Users' ELSE 'Day-Only Users' END AS segment,
-               COUNT(*) AS users, ROUND(AVG(day_orders), 2) AS avg_day_orders
-        FROM u GROUP BY is_night_user
-        """).df()
-        fig_halo = px.bar(halo, x="segment", y="avg_day_orders", text="avg_day_orders",
-                          title="Avg Day Orders per User (Since Launch)")
-        st.plotly_chart(fig_halo, use_container_width=True)
 
-with tab4:
-    st.subheader("💬 Ask the Data")
-    q_opt = st.selectbox("Choose a question or write SQL below:", [
-        "Which city has the highest night order volume?",
-        "What is the average delivery time (minutes) for Night vs Day?",
-        "Top 5 promo codes by usage since launch"
-    ])
-    if q_opt == "Which city has the highest night order volume?":
-        st.dataframe(con.execute("SELECT city, COUNT(*) AS night_orders FROM delivered_orders WHERE since_launch=TRUE AND hour_band='Night' GROUP BY city ORDER BY 2 DESC").df())
-    elif q_opt == "What is the average delivery time (minutes) for Night vs Day?":
-        st.dataframe(con.execute("SELECT hour_band, ROUND(AVG(delivered_minutes), 2) AS avg_mins, ROUND(AVG(promised_minutes), 2) AS avg_promised FROM delivered_orders WHERE since_launch=TRUE GROUP BY hour_band").df())
-    else:
-        st.dataframe(con.execute("SELECT COALESCE(promo_code, 'NONE') AS promo_code, COUNT(*) AS orders FROM delivered_orders WHERE since_launch=TRUE GROUP BY 1 ORDER BY 2 DESC LIMIT 5").df())
+    st.download_button(
+        "⬇ Download Filtered City Summary (CSV)",
+        data=city_df.to_csv(index=False).encode("utf-8"),
+        file_name="zippto_filtered_city_summary.csv",
+        mime="text/csv",
+    )
+
+    with st.expander("📋 The 12 Business Questions (Live from DuckDB)", expanded=False):
+        st.dataframe(pd.DataFrame(get_twelve_questions(con)), use_container_width=True, hide_index=True)
+
+    with st.expander("🧹 Data Quality Audit Report", expanded=False):
+        st.dataframe(get_data_quality_report(con), use_container_width=True, hide_index=True)
+
+# ==============================================================================
+# PAGE 2: PROFITABILITY & UNIT ECONOMICS
+# ==============================================================================
+elif page == "2. Profitability & Unit Economics":
+    st.title("Profitability & Unit Economics")
+    st.caption("Full P&L waterfall: Net Revenue = 22% × (GMV − Discount) + Delivery Fee | Fixed Night Store Cost = ₹2,300/store/night")
+
+    ue_df = get_unit_economics_by_band(con)
+    meta = get_night_window_metadata(con)
+
+    night_row = ue_df[ue_df["hour_band"] == "Night"].iloc[0]
+    day_row = ue_df[ue_df["hour_band"] == "Day"].iloc[0]
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Day CM / Order", f"+₹{day_row['cm_per_order']:.2f}")
+    c2.metric("Night Var. Margin / Order", f"+₹{night_row['var_cm_per_order']:.2f}")
+    c3.metric("Night Fixed Cost / Order", f"-₹{meta['total_night_store_cost'] / night_row['orders']:.2f}")
+    c4.metric("Night Net CM / Order", f"₹{night_row['cm_per_order']:.2f}")
+
+    st.subheader("Band-Level Unit Economics (Since Launch)")
+    st.dataframe(ue_df, use_container_width=True, hide_index=True)
+
+    col1, col2 = st.columns(2)
+    with col1:
+        city_ue = get_city_night_economics(con)
+        fig_c = px.bar(city_ue, x="city", y="cm_per_night_order", color="cm_per_night_order",
+                       color_continuous_scale="RdYlGn", title="Night Contribution Margin / Order by City (₹)")
+        fig_c.update_layout(**PLOT_LAYOUT)
+        st.plotly_chart(fig_c, use_container_width=True)
+
+    with col2:
+        hr_ue = get_hourly_economics(con, where_sql)
+        fig_h = px.line(hr_ue, x="order_hour", y="var_cm_per_order", markers=True,
+                        title="Variable Margin / Order by Hour of Day (IST)")
+        fig_h.update_traces(line_color="#38BDF8")
+        fig_h.update_layout(**PLOT_LAYOUT)
+        st.plotly_chart(fig_h, use_container_width=True)
+
+    st.subheader("City Break-Even & Store-Level Night Economics")
+    st.dataframe(city_ue[["city", "night_stores", "night_orders", "breakeven_orders", "var_cm_per_order", "night_store_cost", "contribution_margin", "cm_per_night_order"]], use_container_width=True, hide_index=True)
+    with st.expander("🏬 Store-Level Night Economics (16 Night-Enabled Stores)"):
+        st.dataframe(get_store_economics(con), use_container_width=True, hide_index=True)
+
+# ==============================================================================
+# PAGE 3: CUSTOMER INTELLIGENCE
+# ==============================================================================
+elif page == "3. Customer Intelligence":
+    st.title("Customer Intelligence")
+    st.caption("Night-Active vs. Day-Only segments, order frequency, and retention")
+
+    ci = get_customer_intelligence(con, where_sql)
+    seg_df = ci["segments"]
+    freq_df = ci["frequency"]
+
+    col1, col2 = st.columns(2)
+    with col1:
+        fig_s = px.bar(seg_df, x="segment", y="avg_day_orders", color="segment",
+                       color_discrete_map={"Night-Active": "#38BDF8", "Day-Only": "#2DD4BF"},
+                       text="avg_day_orders", title="Do Night Users Order More During the Day?")
+        fig_s.update_layout(**PLOT_LAYOUT)
+        st.plotly_chart(fig_s, use_container_width=True)
+
+    with col2:
+        fig_f = px.bar(freq_df, x="frequency_bucket", y="customers", color="customers",
+                       color_continuous_scale="Blues", title="Customer Order Frequency Distribution")
+        fig_f.update_layout(**PLOT_LAYOUT)
+        st.plotly_chart(fig_f, use_container_width=True)
+
+    st.dataframe(seg_df, use_container_width=True, hide_index=True)
+
+# ==============================================================================
+# PAGE 4: A/B EXPERIMENT ANALYSIS
+# ==============================================================================
+elif page == "4. A/B Experiment Analysis":
+    st.title("A/B Experiment Analysis: Free Delivery vs. Control")
+    st.caption("Randomization unit: Customer | Observation window: Since Launch (Weeks 9–16) | Welch's t-test")
+
+    exp = run_experiment_analysis(con)
+    srm = exp["srm"]
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Free Delivery Users", f"{srm['fd_n']:,}")
+    c2.metric("Control Users", f"{srm['ctrl_n']:,}")
+    c3.metric("SRM Check (p-value)", f"{srm['p_value']:.4f}", delta="Balanced" if srm["p_value"] > 0.05 else "Imbalanced")
+    c4.metric("Recommendation", "REJECT Rollout")
+
+    st.subheader("Overall Experiment Metrics (Welch's t-test & 95% CI)")
+    st.dataframe(exp["summary"], use_container_width=True, hide_index=True)
+
+    col1, col2 = st.columns(2)
+    with col1:
+        nov = exp["weekly_novelty"]
+        fig_nov = px.bar(nov, x="week_num", y="lift_pct", color="lift_pct",
+                         color_continuous_scale="Teal", title="Weekly Lift (%) — Novelty Decay (Weeks 9–16)")
+        fig_nov.update_layout(**PLOT_LAYOUT)
+        st.plotly_chart(fig_nov, use_container_width=True)
+
+    with col2:
+        city_exp = exp["city_breakdown"]
+        fig_ce = px.bar(city_exp, x="City", y=["Orders Lift (%)", "Var Margin/User Lift (%)"],
+                        barmode="group", title="City-Wise Experiment Impact (%)")
+        fig_ce.update_layout(**PLOT_LAYOUT)
+        st.plotly_chart(fig_ce, use_container_width=True)
+
+    st.dataframe(city_exp, use_container_width=True, hide_index=True)
+    st.markdown(
+        "<div class='insight-card'><b>Limitations & Recommendation:</b> The +14.85% overall order lift is driven by a Week 9–10 novelty spike (+36.6% → -0.03% by Week 16) and destroys -41.77% of variable margin per order. Reject blanket free delivery; test a ₹499+ minimum basket threshold instead.</div>",
+        unsafe_allow_html=True,
+    )
+
+# ==============================================================================
+# PAGE 5: OPERATIONS ANALYTICS
+# ==============================================================================
+elif page == "5. Operations Analytics":
+    st.title("Operations Analytics & Demand Forecast")
+    st.caption("Hourly order load, rider cost efficiency, on-time %, and 4-week night demand forecast")
+
+    hr_df = get_hourly_economics(con, where_sql)
+    col1, col2 = st.columns(2)
+    with col1:
+        fig_o = px.bar(hr_df, x="order_hour", y="orders", color="hour_band",
+                       color_discrete_map={"Night": "#38BDF8", "Day": "#2DD4BF"},
+                       title="Delivered Orders by Hour (IST)")
+        fig_o.update_layout(**PLOT_LAYOUT)
+        st.plotly_chart(fig_o, use_container_width=True)
+
+    with col2:
+        fig_otp = px.line(hr_df, x="order_hour", y="on_time_pct", markers=True,
+                          title="On-Time Delivery % by Hour (IST)")
+        fig_otp.update_traces(line_color="#2DD4BF")
+        fig_otp.update_layout(**PLOT_LAYOUT)
+        st.plotly_chart(fig_otp, use_container_width=True)
+
+    fc_df = get_night_demand_forecast(con)
+    fig_fc = px.line(fc_df, x="week_num", y="orders", color="type", markers=True,
+                     title="4-Week Night Demand Forecast (Weeks 17–20)")
+    fig_fc.update_layout(**PLOT_LAYOUT)
+    st.plotly_chart(fig_fc, use_container_width=True)
+
+# ==============================================================================
+# PAGE 6: GENAI BUSINESS ANALYST
+# ==============================================================================
+elif page == "6. GenAI Business Analyst":
+    st.title("🤖 GenAI Business Analyst")
+    st.caption("Ask natural-language questions powered by validated read-only DuckDB SQL & Python analytics")
+
+    if "chat_history" not in st.session_state:
+        st.session_state.chat_history = []
+
+    sample_qs = [
+        "Which city is losing the most money during night hours?",
+        "Is free delivery actually profitable?",
+        "Which hour has the highest contribution margin?",
+        "What happens if rider costs increase by 10%?",
+        "Why is Hyderabad performing differently from Patna?",
+    ]
+    st.write("**Quick Questions:**")
+    cols = st.columns(len(sample_qs))
+    selected_q = None
+    for idx, q in enumerate(sample_qs):
+        if cols[idx].button(q, key=f"sq_{idx}", use_container_width=True):
+            selected_q = q
+
+    user_q = st.chat_input("Ask a business question about Zippto Night Owl...")
+    query_to_run = selected_q or user_q
+
+    if query_to_run:
+        res = ask_business_analyst(con, query_to_run)
+        st.session_state.chat_history.append({"q": query_to_run, "res": res})
+
+    for item in reversed(st.session_state.chat_history):
+        res = item["res"]
+        with st.container():
+            st.markdown(f"#### ❓ {item['q']}")
+            st.caption(f"Engine: **{res['mode']}**")
+            st.markdown(res["answer"])
+            if res.get("sql"):
+                with st.expander("🔍 Supporting SQL / Methodology"):
+                    st.code(res["sql"], language="sql")
+            df = res.get("data")
+            if isinstance(df, pd.DataFrame) and not df.empty:
+                st.dataframe(df, use_container_width=True, hide_index=True)
+                if res.get("chart_type") == "bar" and len(df.columns) >= 2:
+                    fig = px.bar(df, x=df.columns[0], y=df.columns[-1])
+                    fig.update_layout(**PLOT_LAYOUT)
+                    st.plotly_chart(fig, use_container_width=True)
+                elif res.get("chart_type") == "line" and len(df.columns) >= 2:
+                    fig = px.line(df, x=df.columns[0], y=df.columns[-1], markers=True)
+                    fig.update_layout(**PLOT_LAYOUT)
+                    st.plotly_chart(fig, use_container_width=True)
+            st.divider()
