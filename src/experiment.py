@@ -7,23 +7,48 @@ from scipy import stats
 
 
 def _welch_df(var_a: float, n_a: int, var_b: float, n_b: int) -> float:
-    """Compute Welch-Satterthwaite degrees of freedom."""
+    """Compute Welch-Satterthwaite degrees of freedom safely."""
+    if n_a < 2 or n_b < 2:
+        return 1.0
     num = (var_a / n_a + var_b / n_b) ** 2
     den = ((var_a / n_a) ** 2) / (n_a - 1) + ((var_b / n_b) ** 2) / (n_b - 1)
     return float(num / den) if den > 0 else float(n_a + n_b - 2)
 
 
 def _welch_row(metric: str, a: np.ndarray, b: np.ndarray) -> dict:
+    """Compute Welch's t-test and 95% CI with edge-case handling for empty, small, or zero-variance arrays."""
     n_a, n_b = len(a), len(b)
-    mean_a, mean_b = float(np.mean(a)), float(np.mean(b))
-    var_a, var_b = float(np.var(a, ddof=1)), float(np.var(b, ddof=1))
+    mean_a = float(np.mean(a)) if n_a > 0 else 0.0
+    mean_b = float(np.mean(b)) if n_b > 0 else 0.0
     diff = mean_a - mean_b
     rel_lift = (100.0 * diff / mean_b) if mean_b != 0 else 0.0
+
+    if n_a < 2 or n_b < 2:
+        return {
+            "Metric": metric,
+            "Free Delivery": round(mean_a, 4),
+            "Control": round(mean_b, 4),
+            "Abs Lift": round(diff, 4),
+            "Rel Lift (%)": round(rel_lift, 2),
+            "Welch df": 0.0,
+            "95% CI Low": round(diff, 4),
+            "95% CI High": round(diff, 4),
+            "p-value": 1.0,
+            "Significant (p<0.05)": False,
+        }
+
+    var_a, var_b = float(np.var(a, ddof=1)), float(np.var(b, ddof=1))
     se = float(np.sqrt(var_a / n_a + var_b / n_b))
     df_w = _welch_df(var_a, n_a, var_b, n_b)
-    t_crit = float(stats.t.ppf(0.975, df_w)) if se > 0 else 0.0
-    ci_low, ci_high = diff - t_crit * se, diff + t_crit * se
-    _, p_val = stats.ttest_ind(a, b, equal_var=False)
+
+    if se == 0.0:
+        ci_low, ci_high, p_val = diff, diff, 1.0
+    else:
+        t_crit = float(stats.t.ppf(0.975, df_w))
+        ci_low, ci_high = diff - t_crit * se, diff + t_crit * se
+        _, raw_p = stats.ttest_ind(a, b, equal_var=False)
+        p_val = 1.0 if np.isnan(raw_p) else float(raw_p)
+
     return {
         "Metric": metric,
         "Free Delivery": round(mean_a, 4),
@@ -33,18 +58,60 @@ def _welch_row(metric: str, a: np.ndarray, b: np.ndarray) -> dict:
         "Welch df": round(df_w, 1),
         "95% CI Low": round(ci_low, 4),
         "95% CI High": round(ci_high, 4),
-        "p-value": float(p_val),
+        "p-value": p_val,
         "Significant (p<0.05)": bool(p_val < 0.05),
     }
+
+
+def _build_order_where(
+    city: str = "All",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    week_range: tuple[int, int] = (9, 16),
+    since_launch_only: bool = True,
+    hour_band: str = "All",
+) -> str:
+    """Build a clean WHERE clause scoped strictly to delivered_orders alias `d`."""
+    clauses = [f"d.week_num BETWEEN {int(week_range[0])} AND {int(week_range[1])}"]
+    if start_date and end_date:
+        clauses.append(f"d.order_date BETWEEN DATE '{start_date}' AND DATE '{end_date}'")
+    if city and city != "All":
+        clauses.append(f"d.city = '{city}'")
+    if since_launch_only:
+        clauses.append("d.since_launch = TRUE")
+    if hour_band == "Day":
+        clauses.append("1 = 0")  # Experiment only evaluates Night orders
+    else:
+        clauses.append("d.hour_band = 'Night'")
+    return " AND ".join(clauses)
 
 
 def run_experiment_analysis(
     con: duckdb.DuckDBPyConnection,
     city: str = "All",
-    where_sql: str = "d.since_launch = TRUE",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    week_range: tuple[int, int] = (9, 16),
+    since_launch_only: bool = True,
+    experiment_group: str = "All",
+    hour_band: str = "All",
 ) -> dict:
     """Run user-level, order-level, city-level, SRM, and weekly novelty experiment analysis."""
-    city_clause = f"WHERE c.city = '{city}'" if city and city != "All" else ""
+    order_where = _build_order_where(
+        city=city,
+        start_date=start_date,
+        end_date=end_date,
+        week_range=week_range,
+        since_launch_only=since_launch_only,
+        hour_band=hour_band,
+    )
+
+    outer_clauses = []
+    if city and city != "All":
+        outer_clauses.append(f"c.city = '{city}'")
+    if experiment_group and experiment_group != "All":
+        outer_clauses.append(f"e.experiment_group = '{experiment_group}'")
+    outer_where = f"WHERE {' AND '.join(outer_clauses)}" if outer_clauses else ""
 
     df_users = con.execute(
         f"""
@@ -62,10 +129,9 @@ def run_experiment_analysis(
         LEFT JOIN (
             SELECT d.*
             FROM delivered_orders d
-            LEFT JOIN experiment_assignment e2 ON d.customer_id = e2.customer_id
-            WHERE {where_sql} AND d.hour_band = 'Night'
+            WHERE {order_where}
         ) d ON e.customer_id = d.customer_id
-        {city_clause}
+        {outer_where}
         GROUP BY e.customer_id, e.experiment_group, c.city
         """
     ).df()
@@ -73,8 +139,12 @@ def run_experiment_analysis(
     fd = df_users[df_users["experiment_group"] == "free_delivery"]
     ctrl = df_users[df_users["experiment_group"] == "control"]
 
-    chi2_srm, p_srm = stats.chisquare([len(fd), len(ctrl)], f_exp=[len(df_users) / 2, len(df_users) / 2])
+    if len(fd) > 0 and len(ctrl) > 0:
+        chi2_srm, p_srm = stats.chisquare([len(fd), len(ctrl)], f_exp=[len(df_users) / 2, len(df_users) / 2])
+    else:
+        chi2_srm, p_srm = 0.0, 1.0
 
+    exp_filter = f"AND e.experiment_group = '{experiment_group}'" if experiment_group and experiment_group != "All" else ""
     df_orders = con.execute(
         f"""
         SELECT
@@ -84,7 +154,7 @@ def run_experiment_analysis(
             (d.net_revenue - d.rider_cost - d.packaging_cost) AS var_margin
         FROM delivered_orders d
         JOIN experiment_assignment e ON d.customer_id = e.customer_id
-        WHERE {where_sql} AND d.hour_band = 'Night'
+        WHERE {order_where} {exp_filter}
         """
     ).df()
     fd_o = df_orders[df_orders["experiment_group"] == "free_delivery"]
@@ -96,12 +166,9 @@ def run_experiment_analysis(
         _welch_row("Night GMV / User (₹)", fd["total_gmv"].values, ctrl["total_gmv"].values),
         _welch_row("Night Net Revenue / User (₹)", fd["total_net_rev"].values, ctrl["total_net_rev"].values),
         _welch_row("Night Var. Margin / User (₹)", fd["var_margin"].values, ctrl["var_margin"].values),
+        _welch_row("Night AOV / Order (₹)", fd_o["gmv"].values, ctrl_o["gmv"].values),
+        _welch_row("Night Var. Margin / Order (₹)", fd_o["var_margin"].values, ctrl_o["var_margin"].values),
     ]
-    if len(fd_o) > 1 and len(ctrl_o) > 1:
-        summary_rows.extend([
-            _welch_row("Night AOV / Order (₹)", fd_o["gmv"].values, ctrl_o["gmv"].values),
-            _welch_row("Night Var. Margin / Order (₹)", fd_o["var_margin"].values, ctrl_o["var_margin"].values),
-        ])
 
     city_rows = []
     for c_name in sorted(df_users["city"].unique()):
@@ -124,7 +191,7 @@ def run_experiment_analysis(
         SELECT d.week_num, e.experiment_group, COUNT(d.order_id) AS orders
         FROM delivered_orders d
         JOIN experiment_assignment e ON d.customer_id = e.customer_id
-        WHERE {where_sql} AND d.hour_band = 'Night'
+        WHERE {order_where} {exp_filter}
         GROUP BY d.week_num, e.experiment_group
         ORDER BY d.week_num
         """

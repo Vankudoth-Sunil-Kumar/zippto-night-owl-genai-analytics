@@ -1,9 +1,11 @@
 """Unit economics and contribution margin calculations for Zippto Night Owl."""
 
+from datetime import timedelta
 import duckdb
 import pandas as pd
 
 NIGHT_STORE_COST_PER_NIGHT = 2300.0
+WEEK_1_START = "2026-08-03"
 LAUNCH_DATE = "2026-09-28"
 OBSERVATION_END_DATE = "2026-11-22"
 
@@ -13,11 +15,30 @@ def get_night_window_metadata(
     city: str = "All",
     start_date: str | None = None,
     end_date: str | None = None,
+    week_range: tuple[int, int] = (9, 16),
+    since_launch_only: bool = True,
+    hour_band: str = "All",
 ) -> dict:
-    """Return operating nights in observation window and night-enabled store count (including zero-order nights)."""
-    eff_start = max(pd.to_datetime(LAUNCH_DATE).date(), pd.to_datetime(start_date).date()) if start_date else pd.to_datetime(LAUNCH_DATE).date()
-    eff_end = pd.to_datetime(end_date).date() if end_date else pd.to_datetime(OBSERVATION_END_DATE).date()
-    num_nights = max(0, (eff_end - eff_start).days + 1)
+    """Compute exact operating-night calendar from the intersection of launch, date, and week filters."""
+    w1_start = pd.to_datetime(WEEK_1_START).date()
+    wk_start_date = w1_start + timedelta(days=(int(week_range[0]) - 1) * 7)
+    wk_end_date = w1_start + timedelta(days=int(week_range[1]) * 7 - 1)
+
+    launch_d = pd.to_datetime(LAUNCH_DATE).date()
+    obs_end_d = pd.to_datetime(OBSERVATION_END_DATE).date()
+
+    eff_start = max(launch_d, wk_start_date)
+    eff_end = min(obs_end_d, wk_end_date)
+
+    if start_date:
+        eff_start = max(eff_start, pd.to_datetime(start_date).date())
+    if end_date:
+        eff_end = min(eff_end, pd.to_datetime(end_date).date())
+
+    if hour_band == "Day" or eff_end < eff_start:
+        num_nights = 0
+    else:
+        num_nights = (eff_end - eff_start).days + 1
 
     city_filter = f"AND city = '{city}'" if city and city != "All" else ""
     num_night_stores = con.execute(
@@ -40,9 +61,20 @@ def get_unit_economics_by_band(
     city: str = "All",
     start_date: str | None = None,
     end_date: str | None = None,
+    week_range: tuple[int, int] = (9, 16),
+    since_launch_only: bool = True,
+    hour_band: str = "All",
 ) -> pd.DataFrame:
-    """Compute unit economics by hour band using an explicit store-night calendar spine for fixed costs."""
-    meta = get_night_window_metadata(con, city=city, start_date=start_date, end_date=end_date)
+    """Compute unit economics by hour band using the exact filtered operating-night calendar."""
+    meta = get_night_window_metadata(
+        con,
+        city=city,
+        start_date=start_date,
+        end_date=end_date,
+        week_range=week_range,
+        since_launch_only=since_launch_only,
+        hour_band=hour_band,
+    )
     fixed_night_cost = meta["total_night_store_cost"]
 
     return con.execute(
@@ -68,7 +100,7 @@ def get_unit_economics_by_band(
             ROUND(AVG(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS var_cm_per_order,
             ROUND(
                 (SUM(d.net_revenue - d.rider_cost - d.packaging_cost)
-                 - CASE WHEN d.hour_band = 'Night' THEN {fixed_night_cost} ELSE 0.0 END) / COUNT(*),
+                 - CASE WHEN d.hour_band = 'Night' THEN {fixed_night_cost} ELSE 0.0 END) / NULLIF(COUNT(*), 0),
                 2
             ) AS cm_per_order
         FROM delivered_orders d
@@ -83,12 +115,33 @@ def get_unit_economics_by_band(
 def get_city_night_economics(
     con: duckdb.DuckDBPyConnection,
     where_sql: str = "d.since_launch = TRUE",
+    city: str = "All",
     start_date: str | None = None,
     end_date: str | None = None,
+    week_range: tuple[int, int] = (9, 16),
+    since_launch_only: bool = True,
+    hour_band: str = "All",
 ) -> pd.DataFrame:
-    """Compute night unit economics by city, explicitly crossing all operating nights with night-enabled stores."""
-    meta = get_night_window_metadata(con, start_date=start_date, end_date=end_date)
-    num_nights = meta["num_nights"]
+    """Compute night unit economics by city, crossing all filtered operating nights with night-enabled stores."""
+    meta = get_night_window_metadata(
+        con,
+        city=city,
+        start_date=start_date,
+        end_date=end_date,
+        week_range=week_range,
+        since_launch_only=since_launch_only,
+        hour_band=hour_band,
+    )
+    if meta["num_nights"] == 0:
+        return pd.DataFrame(
+            columns=[
+                "city", "night_stores", "night_orders", "net_gmv", "net_revenue",
+                "variable_cost", "variable_margin", "var_cm_per_order",
+                "night_store_cost", "contribution_margin", "cm_per_night_order", "breakeven_orders",
+            ]
+        )
+
+    city_filter = f"AND s.city = '{city}'" if city and city != "All" else ""
 
     return con.execute(
         f"""
@@ -100,7 +153,7 @@ def get_city_night_economics(
             SELECT s.store_id, s.city, n.night_date
             FROM stores s
             CROSS JOIN operating_nights n
-            WHERE s.night_enabled = TRUE
+            WHERE s.night_enabled = TRUE {city_filter}
         ),
         city_fixed AS (
             SELECT city, COUNT(DISTINCT store_id) AS night_stores,
@@ -136,8 +189,8 @@ def get_city_night_economics(
             ROUND((COALESCE(co.variable_margin, 0.0) - cf.night_store_cost) / NULLIF(co.night_orders, 0), 2) AS cm_per_night_order,
             ROUND(cf.night_store_cost / NULLIF(co.var_cm_per_order, 0), 0) AS breakeven_orders
         FROM city_fixed cf
-        JOIN city_orders co ON cf.city = co.city
-        ORDER BY cm_per_night_order ASC;
+        LEFT JOIN city_orders co ON cf.city = co.city
+        ORDER BY cm_per_night_order ASC NULLS LAST;
         """
     ).df()
 
@@ -170,9 +223,20 @@ def get_store_economics(
     city: str = "All",
     start_date: str | None = None,
     end_date: str | None = None,
+    week_range: tuple[int, int] = (9, 16),
+    since_launch_only: bool = True,
+    hour_band: str = "All",
 ) -> pd.DataFrame:
     """Compute store-level night economics including zero-order store-nights."""
-    meta = get_night_window_metadata(con, city=city, start_date=start_date, end_date=end_date)
+    meta = get_night_window_metadata(
+        con,
+        city=city,
+        start_date=start_date,
+        end_date=end_date,
+        week_range=week_range,
+        since_launch_only=since_launch_only,
+        hour_band=hour_band,
+    )
     fixed_per_store = meta["num_nights"] * NIGHT_STORE_COST_PER_NIGHT
     city_filter = f"AND s.city = '{city}'" if city and city != "All" else ""
 

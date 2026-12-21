@@ -217,8 +217,25 @@ elif page == "2. Profitability & Unit Economics":
     st.title("Profitability & Unit Economics")
     st.caption("Full P&L waterfall: Net Revenue = 22% × (GMV − Discount) + Delivery Fee | Fixed Night Store Cost = ₹2,300/store/night")
 
-    ue_df = get_unit_economics_by_band(con, where_sql=where_sql, city=sel_city, start_date=start_str, end_date=end_str)
-    meta = get_night_window_metadata(con, city=sel_city, start_date=start_str, end_date=end_str)
+    ue_df = get_unit_economics_by_band(
+        con,
+        where_sql=where_sql,
+        city=sel_city,
+        start_date=start_str,
+        end_date=end_str,
+        week_range=week_range,
+        since_launch_only=since_launch_only,
+        hour_band=sel_band,
+    )
+    meta = get_night_window_metadata(
+        con,
+        city=sel_city,
+        start_date=start_str,
+        end_date=end_str,
+        week_range=week_range,
+        since_launch_only=since_launch_only,
+        hour_band=sel_band,
+    )
 
     night_df = ue_df[ue_df["hour_band"] == "Night"]
     day_df = ue_df[ue_df["hour_band"] == "Day"]
@@ -237,7 +254,16 @@ elif page == "2. Profitability & Unit Economics":
 
     col1, col2 = st.columns(2)
     with col1:
-        city_ue = get_city_night_economics(con, where_sql=where_sql, start_date=start_str, end_date=end_str)
+        city_ue = get_city_night_economics(
+            con,
+            where_sql=where_sql,
+            city=sel_city,
+            start_date=start_str,
+            end_date=end_str,
+            week_range=week_range,
+            since_launch_only=since_launch_only,
+            hour_band=sel_band,
+        )
         if not city_ue.empty:
             fig_c = px.bar(city_ue, x="city", y="cm_per_night_order", color="cm_per_night_order",
                            color_continuous_scale="RdYlGn", title="Night Contribution Margin / Order by City (₹)")
@@ -257,7 +283,20 @@ elif page == "2. Profitability & Unit Economics":
     if not city_ue.empty:
         st.dataframe(city_ue[["city", "night_stores", "night_orders", "breakeven_orders", "var_cm_per_order", "night_store_cost", "contribution_margin", "cm_per_night_order"]], use_container_width=True, hide_index=True)
     with st.expander("🏬 Store-Level Night Economics (Night-Enabled Stores)"):
-        st.dataframe(get_store_economics(con, where_sql=where_sql, city=sel_city, start_date=start_str, end_date=end_str), use_container_width=True, hide_index=True)
+        st.dataframe(
+            get_store_economics(
+                con,
+                where_sql=where_sql,
+                city=sel_city,
+                start_date=start_str,
+                end_date=end_str,
+                week_range=week_range,
+                since_launch_only=since_launch_only,
+                hour_band=sel_band,
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
 
 # ==============================================================================
 # PAGE 3: CUSTOMER INTELLIGENCE
@@ -293,7 +332,16 @@ elif page == "4. A/B Experiment Analysis":
     st.title("A/B Experiment Analysis: Free Delivery vs. Control")
     st.caption("Randomization unit: Customer | Welch's t-test with Welch-Satterthwaite degrees of freedom")
 
-    exp = run_experiment_analysis(con, city=sel_city, where_sql=where_sql)
+    exp = run_experiment_analysis(
+        con,
+        city=sel_city,
+        start_date=start_str,
+        end_date=end_str,
+        week_range=week_range,
+        since_launch_only=since_launch_only,
+        experiment_group=sel_exp,
+        hour_band=sel_band,
+    )
     srm = exp["srm"]
 
     c1, c2, c3, c4 = st.columns(4)
