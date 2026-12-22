@@ -11,6 +11,7 @@ if str(ROOT) not in sys.path:
 
 from src.database import get_connection, DATA_DIR
 from src.cleaning import build_clean_database, get_data_quality_report
+from src.filters import build_filter_clauses
 from src.metrics import (
     get_unit_economics_by_band,
     get_city_night_economics,
@@ -18,8 +19,8 @@ from src.metrics import (
     get_store_economics,
     get_hourly_economics,
 )
-from src.analytics import get_twelve_questions, get_customer_intelligence
-from src.experiment import run_experiment_analysis, _welch_df, _welch_row
+from src.analytics import get_twelve_questions, get_customer_intelligence, get_night_demand_forecast
+from src.experiment import run_experiment_analysis, get_dynamic_experiment_recommendation, _welch_df, _welch_row
 from genai.query_tools import validate_readonly_sql, run_safe_sql, simulate_rider_cost_impact
 from genai.assistant import ask_business_analyst, get_openai_config
 
@@ -137,7 +138,28 @@ def test_ast_sql_security_cannot_be_bypassed(db_con):
 def test_genai_dynamic_fallback_and_gitignore(db_con):
     api_key, model = get_openai_config()
     assert isinstance(api_key, str) and isinstance(model, str)
-    res = ask_business_analyst(db_con, "Which city is losing the most money during night hours?")
-    assert "Hyderabad" in res["answer"]
+    fc = {"city": "Bengaluru", "hour_band": "Night", "experiment_group": "All", "week_range": (9, 16), "since_launch_only": True}
+    res = ask_business_analyst(db_con, "Which city is losing the most money during night hours?", filter_context=fc)
+    assert "Bengaluru" in res["answer"]
+    assert "Bengaluru" in res["scope"]
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
     assert ".env" in gitignore and ".streamlit/secrets.toml" in gitignore
+
+
+def test_filter_separation_dynamic_rec_and_forecast(db_con):
+    parts = build_filter_clauses(city="Bengaluru", hour_band="Night", experiment_group="free_delivery")
+    assert "e.experiment_group" not in parts["order_where"]
+    assert "e.experiment_group" in parts["exp_where"]
+    assert "c.city" in parts["cust_where"]
+
+    exp = run_experiment_analysis(db_con)
+    rec = get_dynamic_experiment_recommendation(exp)
+    assert rec["decision"] == "REJECT Rollout"
+    assert "95% CI" in rec["rationale"]
+
+    fc_blr = get_night_demand_forecast(db_con, city="Bengaluru", experiment_group="free_delivery")
+    assert len(fc_blr) == 12  # 8 actual weeks + 4 forecast weeks
+
+    # Verify Executive Overview CM matches sum of Day CM + Night CM
+    ue = get_unit_economics_by_band(db_con).set_index("hour_band")
+    assert round(ue["contribution_margin"].sum(), 2) == 12984588.50

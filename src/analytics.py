@@ -139,17 +139,32 @@ def get_customer_intelligence(con: duckdb.DuckDBPyConnection, where_sql: str = "
     return {"segments": seg_df, "frequency": freq_df}
 
 
-def get_night_demand_forecast(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
-    """Linear trend 4-week forecast for night orders (Weeks 17-20) based on Weeks 9-16."""
+def get_night_demand_forecast(
+    con: duckdb.DuckDBPyConnection,
+    city: str = "All",
+    experiment_group: str = "All",
+) -> pd.DataFrame:
+    """Linear trend 4-week forecast for night orders (Weeks 17-20) scoped to city and experiment group."""
+    clauses = ["d.since_launch = TRUE", "d.hour_band = 'Night'"]
+    if city and city != "All":
+        clauses.append(f"d.city = '{city}'")
+    if experiment_group and experiment_group != "All":
+        clauses.append(f"e.experiment_group = '{experiment_group}'")
+    where_clause = " AND ".join(clauses)
+
     hist = con.execute(
-        """
-        SELECT week_num, COUNT(*) AS orders
-        FROM delivered_orders
-        WHERE since_launch = TRUE AND hour_band = 'Night'
-        GROUP BY week_num
-        ORDER BY week_num
+        f"""
+        SELECT d.week_num, COUNT(*) AS orders
+        FROM delivered_orders d
+        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+        WHERE {where_clause}
+        GROUP BY d.week_num
+        ORDER BY d.week_num
         """
     ).df()
+    if len(hist) < 2:
+        hist["type"] = "Actual"
+        return hist
     z = np.polyfit(hist["week_num"], hist["orders"], 1)
     p = np.poly1d(z)
     fut = pd.DataFrame({

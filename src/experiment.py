@@ -236,3 +236,53 @@ def run_experiment_analysis(
         "city_breakdown": pd.DataFrame(city_rows),
         "weekly_novelty": piv,
     }
+
+
+def get_dynamic_experiment_recommendation(exp: dict) -> dict:
+    """Compute a dynamic rollout recommendation from customer-level contribution margin, CIs, and p-values."""
+    summary_df = exp.get("summary")
+    if summary_df is None or summary_df.empty:
+        return {"decision": "INSUFFICIENT DATA", "rationale": "No experiment records match the selected filters."}
+
+    s = summary_df.set_index("Metric")
+    cm_row = s.loc["Night Contribution Margin / Assigned User (₹)"]
+    ord_row = s.loc["Night Orders / Assigned User"]
+    nov = exp.get("weekly_novelty")
+
+    cm_diff = float(cm_row["Abs Lift"])
+    cm_ci_low = float(cm_row["95% CI Low"])
+    cm_ci_high = float(cm_row["95% CI High"])
+    cm_p = float(cm_row["p-value"])
+    cm_sig = bool(cm_row["Significant (p<0.05)"])
+
+    ord_lift = float(ord_row["Rel Lift (%)"])
+    ord_p = float(ord_row["p-value"])
+
+    nov_text = ""
+    if nov is not None and len(nov) >= 2 and "lift_pct" in nov.columns:
+        w1, w_last = int(nov["week_num"].iloc[0]), int(nov["week_num"].iloc[-1])
+        l1, l_last = float(nov["lift_pct"].iloc[0]), float(nov["lift_pct"].iloc[-1])
+        nov_text = f" Weekly order lift moved from {l1:+.2f}% (Week {w1}) to {l_last:+.2f}% (Week {w_last})."
+
+    if cm_sig and cm_diff < 0:
+        decision = "REJECT Rollout"
+        rationale = (
+            f"Customer-level Night Contribution Margin / Assigned User changed by ₹{cm_diff:+.2f}/user "
+            f"(95% CI [₹{cm_ci_low:+.2f}, ₹{cm_ci_high:+.2f}], p = {cm_p:.2e}). "
+            f"Although Night Orders / Assigned User lifted {ord_lift:+.2f}% (p = {ord_p:.2e}), "
+            f"free delivery significantly destroys customer-level contribution margin.{nov_text}"
+        )
+    elif cm_sig and cm_diff > 0:
+        decision = "APPROVE Rollout"
+        rationale = (
+            f"Customer-level Night Contribution Margin / Assigned User improved by ₹{cm_diff:+.2f}/user "
+            f"(95% CI [₹{cm_ci_low:+.2f}, ₹{cm_ci_high:+.2f}], p = {cm_p:.2e}) with {ord_lift:+.2f}% order lift.{nov_text}"
+        )
+    else:
+        decision = "INCONCLUSIVE — Extend Test"
+        rationale = (
+            f"Customer-level Night Contribution Margin / Assigned User change (₹{cm_diff:+.2f}/user, "
+            f"95% CI [₹{cm_ci_low:+.2f}, ₹{cm_ci_high:+.2f}], p = {cm_p:.3f}) is not statistically significant.{nov_text}"
+        )
+
+    return {"decision": decision, "rationale": rationale}
