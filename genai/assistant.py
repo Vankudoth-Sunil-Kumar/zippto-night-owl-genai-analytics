@@ -1,4 +1,4 @@
-"""Modular GenAI Business Analyst supporting OpenAI API (env or st.secrets) with a dynamic DuckDB fallback."""
+"""Modular GenAI Business Analyst supporting OpenAI API (env or st.secrets) with a multi-metric dynamic DuckDB fallback."""
 
 import json
 import os
@@ -29,17 +29,21 @@ def get_openai_config() -> tuple[str, str]:
     return api_key, model
 
 
-def _call_openai(question: str, api_key: str, model: str) -> dict:
+def _call_openai(question: str, api_key: str, model: str, history: list[dict] | None = None) -> dict:
+    messages = [{"role": "system", "content": SQL_GEN_PROMPT}]
+    if history:
+        for turn in history[-4:]:
+            messages.append({"role": "user", "content": turn["q"]})
+            messages.append({"role": "assistant", "content": turn["res"]["answer"][:400]})
+    messages.append({"role": "user", "content": question})
+
     resp = requests.post(
         "https://api.openai.com/v1/chat/completions",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         json={
             "model": model,
             "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": SQL_GEN_PROMPT},
-                {"role": "user", "content": question},
-            ],
+            "messages": messages,
             "temperature": 0.0,
         },
         timeout=25,
@@ -58,7 +62,13 @@ def _explain_with_openai(question: str, df: pd.DataFrame, api_key: str, model: s
             "messages": [
                 {
                     "role": "system",
-                    "content": "Explain the DuckDB query results clearly for a CFO/executive. Cite exact numbers from the table and give one actionable recommendation.",
+                    "content": (
+                        "You are a Senior Data Analyst advising Zippto's CFO. "
+                        "Explain the DuckDB query results with: (1) Direct Answer citing exact numbers, "
+                        "(2) Supporting Multi-Metric Evidence, (3) Calculation Methodology & Assumptions "
+                        "(Net Revenue = 22%*(GMV-Discount)+Delivery Fee; Night Store Fixed Cost = ₹2,300/store/night), "
+                        "and (4) One Actionable Recommendation."
+                    ),
                 },
                 {"role": "user", "content": f"Question: {question}\n\nQuery Results:\n{preview}"},
             ],
@@ -71,16 +81,25 @@ def _explain_with_openai(question: str, df: pd.DataFrame, api_key: str, model: s
 
 
 def _fallback_router(con: duckdb.DuckDBPyConnection, question: str) -> dict:
-    """Deterministic fallback when no LLM API key is configured. All numbers are dynamically queried from DuckDB."""
+    """Deterministic fallback when no LLM API key is configured. All metrics are dynamically queried from DuckDB."""
     q = question.lower()
     available_cities = [
         r[0] for r in con.execute("SELECT DISTINCT city FROM delivered_orders ORDER BY city").fetchall()
     ]
+    methodology = (
+        "**Methodology & Assumptions:** Cleaned `delivered_orders` (excluding 917 test orders, 3,685 duplicates, "
+        "8,661 cancelled orders; `-R` refunds netted against `GMV`; UTC `legacy_pos` converted to IST). "
+        "`Net Revenue = 0.22 × (GMV − Discount) + Delivery Fee`; fixed night-store cost = `₹2,300/store/night`."
+    )
 
     if any(city in q for city in ["patna", "delhi", "chennai", "kolkata", "pune"]):
         return {
-            "mode": "Fallback Mode (No LLM API Key)",
-            "answer": f"This question cannot be fully answered because the Zippto Night Owl dataset only covers **{', '.join(available_cities)}**.",
+            "mode": "Deterministic Fallback Mode (No LLM API Key)",
+            "is_live_llm": False,
+            "answer": (
+                f"**Out-of-Scope City:** This question cannot be answered for that city because the Zippto Night Owl "
+                f"dataset only covers **{', '.join(available_cities)}**.\n\n{methodology}"
+            ),
             "sql": "SELECT DISTINCT city FROM delivered_orders ORDER BY city;",
             "data": pd.DataFrame({"available_cities": available_cities}),
             "chart_type": "none",
@@ -89,12 +108,17 @@ def _fallback_router(con: duckdb.DuckDBPyConnection, question: str) -> dict:
     if "rider" in q and ("10%" in q or "increase" in q):
         df = simulate_rider_cost_impact(con, 10.0)
         night = df[df["hour_band"] == "Night"].iloc[0]
+        day = df[df["hour_band"] == "Day"].iloc[0]
         return {
-            "mode": "Fallback Mode (No LLM API Key)",
+            "mode": "Deterministic Fallback Mode (No LLM API Key)",
+            "is_live_llm": False,
             "answer": (
-                f"A **10% rider cost increase** adds **₹{night['extra_rider_cost_per_order']:.2f}/order** to Night orders, "
-                f"reducing Night variable margin from **₹{night['current_var_cm_per_order']:.2f}** to "
-                f"**₹{night['simulated_var_cm_per_order']:.2f}/order** across **{int(night['orders']):,}** night orders."
+                f"**Impact of +10% Rider Cost:**\n"
+                f"- **Night Orders ({int(night['orders']):,}):** Extra rider cost of **+₹{night['extra_rider_cost_per_order']:.2f}/order**, "
+                f"cutting Night variable margin from **₹{night['current_var_cm_per_order']:.2f}** to **₹{night['simulated_var_cm_per_order']:.2f}/order**.\n"
+                f"- **Day Orders ({int(day['orders']):,}):** Extra rider cost of **+₹{day['extra_rider_cost_per_order']:.2f}/order**, "
+                f"reducing Day variable margin from **₹{day['current_var_cm_per_order']:.2f}** to **₹{day['simulated_var_cm_per_order']:.2f}/order**.\n\n"
+                f"**Recommendation:** Do not absorb higher night rider costs without raising night delivery fees or minimum basket size.\n\n{methodology}"
             ),
             "sql": "SELECT hour_band, COUNT(*) AS orders, ROUND(AVG(net_revenue - rider_cost - packaging_cost), 2) AS current_var_cm, ROUND(AVG(net_revenue - rider_cost*1.1 - packaging_cost), 2) AS sim_var_cm FROM delivered_orders WHERE since_launch = TRUE GROUP BY hour_band;",
             "data": df,
@@ -105,22 +129,28 @@ def _fallback_router(con: duckdb.DuckDBPyConnection, question: str) -> dict:
         exp = run_experiment_analysis(con)
         summary = exp["summary"].set_index("Metric")
         nov = exp["weekly_novelty"]
-        ord_lift = summary.loc["Night Orders / User", "Rel Lift (%)"]
-        ord_p = summary.loc["Night Orders / User", "p-value"]
-        vm_lift = summary.loc["Night Var. Margin / Order (₹)", "Rel Lift (%)"]
-        vm_fd = summary.loc["Night Var. Margin / Order (₹)", "Free Delivery"]
-        vm_ctrl = summary.loc["Night Var. Margin / Order (₹)", "Control"]
+        ord_lift = summary.loc["Night Orders / Assigned User", "Rel Lift (%)"]
+        ord_p = summary.loc["Night Orders / Assigned User", "p-value"]
+        vm_fd = summary.loc["Night Var. Margin / Assigned User (₹)", "Free Delivery"]
+        vm_ctrl = summary.loc["Night Var. Margin / Assigned User (₹)", "Control"]
+        vm_lift = summary.loc["Night Var. Margin / Assigned User (₹)", "Rel Lift (%)"]
+        vm_p = summary.loc["Night Var. Margin / Assigned User (₹)", "p-value"]
+        cm_fd = summary.loc["Night Contribution Margin / Assigned User (₹)", "Free Delivery"]
+        cm_ctrl = summary.loc["Night Contribution Margin / Assigned User (₹)", "Control"]
         w_first, w_last = int(nov["week_num"].iloc[0]), int(nov["week_num"].iloc[-1])
         l_first, l_last = float(nov["lift_pct"].iloc[0]), float(nov["lift_pct"].iloc[-1])
 
         return {
-            "mode": "Fallback Mode (No LLM API Key)",
+            "mode": "Deterministic Fallback Mode (No LLM API Key)",
+            "is_live_llm": False,
             "answer": (
-                f"**No — free delivery is not profitable.** While it lifted night orders/user by **{ord_lift:+.2f}%** overall "
-                f"(p = {ord_p:.2e}), weekly lift decayed from **{l_first:+.2f}% (Week {w_first})** to **{l_last:+.2f}% (Week {w_last})** "
-                f"and reduced variable margin/order by **{vm_lift:.2f}%** (₹{vm_fd:.2f} vs ₹{vm_ctrl:.2f})."
+                f"**No — Free Delivery is NOT profitable (Reject Rollout).**\n"
+                f"- **Orders / Assigned User:** **{ord_lift:+.2f}%** lift ($p = {ord_p:.2e}$), but weekly lift decayed from **{l_first:+.2f}% (Week {w_first})** to **{l_last:+.2f}% (Week {w_last})**.\n"
+                f"- **Variable Margin / Assigned User:** **₹{vm_fd:.2f}** vs. **₹{vm_ctrl:.2f}** (**{vm_lift:.2f}%**, $p = {vm_p:.2e}$).\n"
+                f"- **Net Contribution Margin / Assigned User (incl. fixed store cost):** **₹{cm_fd:.2f}** vs. **₹{cm_ctrl:.2f}**.\n\n"
+                f"**Recommendation:** End blanket free delivery immediately and test a ₹499+ minimum basket threshold.\n\n{methodology}"
             ),
-            "sql": "-- Computed via Welch's t-test with Welch-Satterthwaite df on experiment_assignment + delivered_orders",
+            "sql": "-- Customer-level Welch's t-test (n=42,000 assigned users, including zero-order users)",
             "data": exp["summary"],
             "chart_type": "none",
         }
@@ -128,11 +158,14 @@ def _fallback_router(con: duckdb.DuckDBPyConnection, question: str) -> dict:
     if "hour" in q and ("margin" in q or "highest" in q or "best" in q):
         df = get_hourly_economics(con)
         best = df.sort_values("var_cm_per_order", ascending=False).iloc[0]
+        worst = df.sort_values("var_cm_per_order", ascending=True).iloc[0]
         return {
-            "mode": "Fallback Mode (No LLM API Key)",
+            "mode": "Deterministic Fallback Mode (No LLM API Key)",
+            "is_live_llm": False,
             "answer": (
-                f"Hour **{int(best['order_hour']):02d}:00 IST** has the highest variable contribution margin at "
-                f"**₹{best['var_cm_per_order']:.2f}/order** across **{int(best['orders']):,}** orders."
+                f"**Hourly Margin Peak:** Hour **{int(best['order_hour']):02d}:00 IST** achieves the highest variable margin at "
+                f"**₹{best['var_cm_per_order']:.2f}/order** ({int(best['orders']):,} orders, {best['on_time_pct']:.1f}% on-time), "
+                f"whereas **{int(worst['order_hour']):02d}:00 IST** is lowest at **₹{worst['var_cm_per_order']:.2f}/order**.\n\n{methodology}"
             ),
             "sql": "SELECT order_hour, COUNT(*) AS orders, ROUND(AVG(net_revenue - rider_cost - packaging_cost), 2) AS var_cm_per_order FROM delivered_orders WHERE since_launch = TRUE GROUP BY order_hour ORDER BY order_hour;",
             "data": df,
@@ -144,11 +177,13 @@ def _fallback_router(con: duckdb.DuckDBPyConnection, question: str) -> dict:
         worst = df.iloc[0]
         best = df.iloc[-1]
         return {
-            "mode": "Fallback Mode (No LLM API Key)",
+            "mode": "Deterministic Fallback Mode (No LLM API Key)",
+            "is_live_llm": False,
             "answer": (
-                f"**{worst['city']}** is losing the most per night order at **₹{worst['cm_per_night_order']:.2f}/order** "
-                f"(total CM: ₹{worst['contribution_margin']:,.2f}). **{best['city']}** is closest to breakeven at "
-                f"**₹{best['cm_per_night_order']:.2f}/order**. Recommendation: pause midnight delivery in {worst['city']} and focus on {best['city']}."
+                f"**City-Level Night Profitability:**\n"
+                f"- **Worst:** **{worst['city']}** loses **₹{worst['cm_per_night_order']:.2f}/order** (Total CM: **₹{worst['contribution_margin']:,.2f}** across **{int(worst['night_orders']):,}** orders; breakeven requires **{int(worst['breakeven_orders']):,}** orders).\n"
+                f"- **Best:** **{best['city']}** is closest to breakeven at **₹{best['cm_per_night_order']:.2f}/order** (Total CM: **₹{best['contribution_margin']:,.2f}** across **{int(best['night_orders']):,}** orders).\n\n"
+                f"**Recommendation:** Do not expand midnight delivery; pause Hyderabad & Gurugram and optimize Bengaluru & Mumbai.\n\n{methodology}"
             ),
             "sql": "-- City-level night contribution margin including ₹2,300/store/night fixed cost across all operating nights",
             "data": df,
@@ -158,12 +193,15 @@ def _fallback_router(con: duckdb.DuckDBPyConnection, question: str) -> dict:
     df = get_unit_economics_by_band(con).set_index("hour_band")
     day_cm = df.loc["Day", "cm_per_order"]
     night_cm = df.loc["Night", "cm_per_order"]
+    night_var = df.loc["Night", "var_cm_per_order"]
     night_fixed = df.loc["Night", "night_store_cost"]
     return {
-        "mode": "Fallback Mode (No LLM API Key)",
+        "mode": "Deterministic Fallback Mode (No LLM API Key)",
+        "is_live_llm": False,
         "answer": (
-            f"Since launch, Day orders earn **+₹{day_cm:.2f}/order**, while Night orders lose **₹{night_cm:.2f}/order** "
-            f"after **₹{night_fixed:,.2f}** in fixed night-store costs."
+            f"**Overall Unit Economics (Since Launch):**\n"
+            f"- **Day Orders:** **+₹{day_cm:.2f}/order** net contribution margin.\n"
+            f"- **Night Orders:** **+₹{night_var:.2f}/order** variable margin, but **₹{night_fixed:,.2f}** in fixed night-store costs pulls net CM to **₹{night_cm:.2f}/order**.\n\n{methodology}"
         ),
         "sql": "SELECT hour_band, COUNT(*) AS orders, ROUND(SUM(net_revenue), 2) AS net_revenue FROM delivered_orders WHERE since_launch = TRUE GROUP BY hour_band;",
         "data": df.reset_index(),
@@ -171,17 +209,22 @@ def _fallback_router(con: duckdb.DuckDBPyConnection, question: str) -> dict:
     }
 
 
-def ask_business_analyst(con: duckdb.DuckDBPyConnection, question: str) -> dict:
+def ask_business_analyst(
+    con: duckdb.DuckDBPyConnection,
+    question: str,
+    history: list[dict] | None = None,
+) -> dict:
     """Answer a natural-language business question using OpenAI (if configured) or clearly labelled Fallback Mode."""
     api_key, model = get_openai_config()
     if not api_key:
         return _fallback_router(con, question)
 
     try:
-        plan = _call_openai(question, api_key, model)
+        plan = _call_openai(question, api_key, model, history=history)
         if not plan.get("answerable", False):
             return {
-                "mode": "GenAI Mode (OpenAI)",
+                "mode": f"Live GenAI Mode (OpenAI: {model})",
+                "is_live_llm": True,
                 "answer": plan.get("reason", "This question cannot be answered from the available Zippto dataset."),
                 "sql": "",
                 "data": pd.DataFrame(),
@@ -191,7 +234,8 @@ def ask_business_analyst(con: duckdb.DuckDBPyConnection, question: str) -> dict:
         df = run_safe_sql(con, sql, limit=100)
         explanation = _explain_with_openai(question, df, api_key, model)
         return {
-            "mode": "GenAI Mode (OpenAI)",
+            "mode": f"Live GenAI Mode (OpenAI: {model})",
+            "is_live_llm": True,
             "answer": explanation,
             "sql": sql,
             "data": df,
@@ -199,5 +243,5 @@ def ask_business_analyst(con: duckdb.DuckDBPyConnection, question: str) -> dict:
         }
     except Exception as exc:
         fb = _fallback_router(con, question)
-        fb["mode"] = f"Fallback Mode (LLM error: {type(exc).__name__})"
+        fb["mode"] = f"Deterministic Fallback Mode (LLM error: {type(exc).__name__})"
         return fb

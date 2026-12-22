@@ -350,8 +350,11 @@ elif page == "4. A/B Experiment Analysis":
     c3.metric("SRM Check (p-value)", f"{srm['p_value']:.4f}", delta="Balanced" if srm["p_value"] > 0.05 else "Imbalanced")
     c4.metric("Recommendation", "REJECT Rollout")
 
-    st.subheader("Overall Experiment Metrics (Welch's t-test & 95% CI)")
+    st.subheader("Customer-Level Inferential Metrics (Welch's t-test & 95% CI, n = Assigned Users)")
     st.dataframe(exp["summary"], use_container_width=True, hide_index=True)
+
+    with st.expander("Descriptive Order-Level Averages (Not Independent Tests — Within-User Clustering Applies)"):
+        st.dataframe(exp["descriptive_orders"], use_container_width=True, hide_index=True)
 
     col1, col2 = st.columns(2)
     with col1:
@@ -433,14 +436,17 @@ elif page == "6. GenAI Business Analyst":
     query_to_run = selected_q or user_q
 
     if query_to_run:
-        res = ask_business_analyst(con, query_to_run)
+        res = ask_business_analyst(con, query_to_run, history=st.session_state.chat_history)
         st.session_state.chat_history.append({"q": query_to_run, "res": res})
 
     for item in reversed(st.session_state.chat_history):
         res = item["res"]
         with st.container():
             st.markdown(f"#### ❓ {item['q']}")
-            st.caption(f"Engine: **{res['mode']}**")
+            if res.get("is_live_llm"):
+                st.success(f"Engine: **{res['mode']}**")
+            else:
+                st.info(f"Engine: **{res['mode']}**")
             st.markdown(res["answer"])
             if res.get("sql"):
                 with st.expander("🔍 Supporting SQL / Methodology"):

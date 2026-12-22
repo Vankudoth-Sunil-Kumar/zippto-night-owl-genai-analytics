@@ -1,9 +1,11 @@
-"""A/B Experiment analysis for Zippto Night Owl free-delivery test."""
+"""A/B Experiment analysis for Zippto Night Owl free-delivery test (strictly customer-level inference)."""
 
 import duckdb
 import numpy as np
 import pandas as pd
 from scipy import stats
+
+from src.metrics import get_night_window_metadata
 
 
 def _welch_df(var_a: float, n_a: int, var_b: float, n_b: int) -> float:
@@ -96,7 +98,7 @@ def run_experiment_analysis(
     experiment_group: str = "All",
     hour_band: str = "All",
 ) -> dict:
-    """Run user-level, order-level, city-level, SRM, and weekly novelty experiment analysis."""
+    """Run customer-level inferential tests (including zero-order users and CM/user), SRM, city breakdown, and weekly novelty."""
     order_where = _build_order_where(
         city=city,
         start_date=start_date,
@@ -123,7 +125,8 @@ def run_experiment_analysis(
             CASE WHEN COUNT(d.order_id) > 0 THEN 1 ELSE 0 END AS converted,
             COALESCE(SUM(d.gmv), 0.0) AS total_gmv,
             COALESCE(SUM(d.net_revenue), 0.0) AS total_net_rev,
-            COALESCE(SUM(d.net_revenue - d.rider_cost - d.packaging_cost), 0.0) AS var_margin
+            COALESCE(SUM(d.net_revenue - d.rider_cost - d.packaging_cost), 0.0) AS var_margin,
+            AVG(d.gmv) AS customer_avg_basket
         FROM experiment_assignment e
         JOIN customers c ON e.customer_id = c.customer_id
         LEFT JOIN (
@@ -136,6 +139,20 @@ def run_experiment_analysis(
         """
     ).df()
 
+    # Allocate fixed night-store cost equally across assigned users in scope for Contribution Margin / Assigned User
+    meta = get_night_window_metadata(
+        con,
+        city=city,
+        start_date=start_date,
+        end_date=end_date,
+        week_range=week_range,
+        since_launch_only=since_launch_only,
+        hour_band=hour_band,
+    )
+    n_total_users = len(df_users)
+    fixed_per_user = (meta["total_night_store_cost"] / n_total_users) if n_total_users > 0 else 0.0
+    df_users["contribution_margin"] = df_users["var_margin"] - fixed_per_user
+
     fd = df_users[df_users["experiment_group"] == "free_delivery"]
     ctrl = df_users[df_users["experiment_group"] == "control"]
 
@@ -144,31 +161,36 @@ def run_experiment_analysis(
     else:
         chi2_srm, p_srm = 0.0, 1.0
 
-    exp_filter = f"AND e.experiment_group = '{experiment_group}'" if experiment_group and experiment_group != "All" else ""
-    df_orders = con.execute(
-        f"""
-        SELECT
-            e.experiment_group,
-            d.city,
-            d.gmv,
-            (d.net_revenue - d.rider_cost - d.packaging_cost) AS var_margin
-        FROM delivered_orders d
-        JOIN experiment_assignment e ON d.customer_id = e.customer_id
-        WHERE {order_where} {exp_filter}
-        """
-    ).df()
-    fd_o = df_orders[df_orders["experiment_group"] == "free_delivery"]
-    ctrl_o = df_orders[df_orders["experiment_group"] == "control"]
+    # Customer-level AOV among converting buyers (1 independent observation per buyer)
+    fd_buyers = fd["customer_avg_basket"].dropna().values
+    ctrl_buyers = ctrl["customer_avg_basket"].dropna().values
 
     summary_rows = [
         _welch_row("Night Conversion Rate", fd["converted"].values, ctrl["converted"].values),
-        _welch_row("Night Orders / User", fd["night_orders"].values, ctrl["night_orders"].values),
-        _welch_row("Night GMV / User (₹)", fd["total_gmv"].values, ctrl["total_gmv"].values),
-        _welch_row("Night Net Revenue / User (₹)", fd["total_net_rev"].values, ctrl["total_net_rev"].values),
-        _welch_row("Night Var. Margin / User (₹)", fd["var_margin"].values, ctrl["var_margin"].values),
-        _welch_row("Night AOV / Order (₹)", fd_o["gmv"].values, ctrl_o["gmv"].values),
-        _welch_row("Night Var. Margin / Order (₹)", fd_o["var_margin"].values, ctrl_o["var_margin"].values),
+        _welch_row("Night Orders / Assigned User", fd["night_orders"].values, ctrl["night_orders"].values),
+        _welch_row("Night GMV / Assigned User (₹)", fd["total_gmv"].values, ctrl["total_gmv"].values),
+        _welch_row("Night Net Revenue / Assigned User (₹)", fd["total_net_rev"].values, ctrl["total_net_rev"].values),
+        _welch_row("Night Var. Margin / Assigned User (₹)", fd["var_margin"].values, ctrl["var_margin"].values),
+        _welch_row("Night Contribution Margin / Assigned User (₹)", fd["contribution_margin"].values, ctrl["contribution_margin"].values),
+        _welch_row("Customer Avg Basket (Buyers, ₹)", fd_buyers, ctrl_buyers),
     ]
+
+    # Descriptive order-level averages (not used for independent-sample p-values due to within-user clustering)
+    exp_filter = f"AND e.experiment_group = '{experiment_group}'" if experiment_group and experiment_group != "All" else ""
+    desc_orders = con.execute(
+        f"""
+        SELECT
+            e.experiment_group,
+            COUNT(*) AS orders,
+            ROUND(AVG(d.gmv), 2) AS avg_order_gmv,
+            ROUND(AVG(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS avg_var_margin_per_order
+        FROM delivered_orders d
+        JOIN experiment_assignment e ON d.customer_id = e.customer_id
+        WHERE {order_where} {exp_filter}
+        GROUP BY e.experiment_group
+        ORDER BY e.experiment_group;
+        """
+    ).df()
 
     city_rows = []
     for c_name in sorted(df_users["city"].unique()):
@@ -210,6 +232,7 @@ def run_experiment_analysis(
     return {
         "srm": {"fd_n": len(fd), "ctrl_n": len(ctrl), "chi2": float(chi2_srm), "p_value": float(p_srm)},
         "summary": pd.DataFrame(summary_rows),
+        "descriptive_orders": desc_orders,
         "city_breakdown": pd.DataFrame(city_rows),
         "weekly_novelty": piv,
     }
