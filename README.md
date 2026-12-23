@@ -71,9 +71,8 @@ pytest -v
 streamlit run app.py
 ```
 
-### Live GenAI Mode vs. Fallback Mode
-- **Live LLM Mode:** Set `OPENAI_API_KEY` in `.env` (or Streamlit Secrets).
-- **Fallback Mode:** When no API key is set, Page 6 runs in a clearly labelled **Deterministic Fallback Mode** using live DuckDB queries.
+- **Live GenAI Mode vs. Fallback Mode:** Set `OPENAI_API_KEY` in `.env` (or Streamlit Secrets). When unset, Page 6 runs in a clearly labelled **Deterministic Fallback Mode** using live DuckDB queries.
+- **Additional Docs:** See [REPORT.md](REPORT.md) for the CFO Memo & 12 Questions, [docs/WALKTHROUGH_PREP.md](docs/WALKTHROUGH_PREP.md) for walkthrough notes, and [docs/DEPLOYMENT_CHECKLIST.md](docs/DEPLOYMENT_CHECKLIST.md) for deployment steps.
 
 ---
 
