@@ -18,9 +18,21 @@ from src.metrics import (
     get_night_window_metadata,
     get_store_economics,
     get_hourly_economics,
+    get_weekday_economics,
+    get_rider_cost_sensitivity,
+    get_store_cost_sensitivity,
+    simulate_breakeven_scenario,
 )
-from src.analytics import get_twelve_questions, get_customer_intelligence, get_night_demand_forecast
+from src.analytics import (
+    get_twelve_questions,
+    get_customer_intelligence,
+    get_night_demand_forecast,
+    get_forecast_evaluation,
+    get_daily_night_forecast,
+    get_city_night_forecasts,
+)
 from src.experiment import run_experiment_analysis, get_dynamic_experiment_recommendation, _welch_df, _welch_row
+from src.pdf_export import generate_cfo_memo_pdf
 from genai.query_tools import validate_readonly_sql, run_safe_sql, simulate_rider_cost_impact
 from genai.assistant import ask_business_analyst, get_openai_config
 
@@ -168,3 +180,43 @@ def test_filter_separation_dynamic_rec_and_forecast(db_con):
     # Verify Executive Overview CM matches sum of Day CM + Night CM
     ue = get_unit_economics_by_band(db_con).set_index("hour_band")
     assert round(ue["contribution_margin"].sum(), 2) == 12984588.50
+
+
+def test_advanced_economics_and_breakeven_simulator(db_con):
+    wk = get_weekday_economics(db_con)
+    assert len(wk) == 14  # 7 days x 2 bands
+    r_sens = get_rider_cost_sensitivity(db_con)
+    assert len(r_sens) == 7
+    s_sens = get_store_cost_sensitivity(db_con)
+    assert len(s_sens) == 5
+    sim = simulate_breakeven_scenario(db_con, extra_fee_per_order=25.0)
+    assert sim["sim_cm_per_order"] > 0
+
+
+def test_experiment_fixed_cost_invariant_to_group_filter(db_con):
+    exp_all = run_experiment_analysis(db_con, experiment_group="All")
+    exp_fd = run_experiment_analysis(db_con, experiment_group="free_delivery")
+    cm_all = exp_all["summary"].set_index("Metric").loc["Night Contribution Margin / Assigned User (₹)", "Free Delivery"]
+    cm_fd = exp_fd["summary"].set_index("Metric").loc["Night Contribution Margin / Assigned User (₹)", "Free Delivery"]
+    assert cm_all == cm_fd
+
+
+def test_bonus_forecast_cohorts_genai_and_pdf(db_con):
+    ev = get_forecast_evaluation(db_con)
+    assert len(ev) == 2 and "MAE" in ev.columns and "RMSE" in ev.columns
+    daily = get_daily_night_forecast(db_con)
+    assert not daily.empty
+    city_fc = get_city_night_forecasts(db_con)
+    assert set(city_fc["city"].unique()) == {"Bengaluru", "Mumbai", "Gurugram", "Hyderabad"}
+
+    ci = get_customer_intelligence(db_con)
+    assert not ci["cohorts"].empty and "day_orders_test" in ci
+
+    r_dec = ask_business_analyst(db_con, "What happens if rider costs decrease by 15%?")
+    assert "-15.0%" in r_dec["answer"]
+    r_fc = ask_business_analyst(db_con, "What is the four-week demand forecast?")
+    assert "Week 17" in r_fc["answer"]
+
+    pdf_bytes = generate_cfo_memo_pdf(db_con)
+    assert pdf_bytes[:4] == b"%PDF"
+    assert (ROOT / "LICENSE").exists()
