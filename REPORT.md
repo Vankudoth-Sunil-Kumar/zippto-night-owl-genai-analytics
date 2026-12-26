@@ -23,14 +23,16 @@
 
 ## M1. Data Quality Audit
 
-| Issue | Rows Affected | Fix Applied | Before | After |
+| Issue | Rows affected | Fix | Before | After |
 | :--- | :--- | :--- | :--- | :--- |
-| **Test Orders** | 917 | Excluded `is_test = TRUE` | 340,249 raw rows | 339,332 non-test rows |
-| **Duplicate `order_id`s** | 3,685 (non-test) | Deduplicated via `ROW_NUMBER() OVER (PARTITION BY order_id)` | 339,332 rows | 335,647 unique rows |
-| **Mixed UTC & IST Timestamps** | 102,224 (`legacy_pos`) | Parsed `legacy_pos` as UTC and added `+05:30` to convert to IST; kept `app` as IST | Mixed timezones | Unified `created_at_ist` |
-| **City Spellings** | 13 variants | Normalized (`BLR`/`Bangalore`/`bengaluru` → `Bengaluru`; `Bombay`/`mumbai` → `Mumbai`; `Gurgaon`/`gurugram` → `Gurugram`; `Hyd`/`hyderabad` → `Hyderabad`) | 13 city strings | 4 canonical cities |
-| **Refunds as Negative Rows** | 10,005 unique (`-R` suffix) | Linked `REPLACE(order_id, '-R', '')` to base `DELIVERED` order to compute `net_gmv = gmv - refunded_gmv` | Separate negative rows | Netted against delivered orders |
-| **Cancelled Orders** | 8,661 unique | Excluded `status = 'CANCELLED'` from delivered analysis | 335,647 unique rows | **316,981 delivered orders** |
+| **Test Orders (`is_test = TRUE`)** | 917 | Excluded before deduplication | 340,249 raw rows | 339,332 non-test rows |
+| **Duplicate `order_id` (non-test)** | 3,685 | Deduplicated via `ROW_NUMBER()` ordered by parsed IST timestamp | 339,332 non-test rows | 335,647 unique rows |
+| **Mixed UTC/IST Timestamps (`legacy_pos`)** | 102,224 | Parsed `legacy_pos` UTC and added `+05:30` to convert to IST | 102,224 UTC-stamped rows | 0 UTC rows (all IST) |
+| **UTC-to-IST Night-Window Misclassification** | 6,776 | Reclassified `legacy_pos` orders whose UTC hour was 00–03 into Day IST | 6,776 false-night orders | 0 misclassified orders |
+| **Inconsistent City Spellings** | 13 variants | Normalized 13 raw spellings to 4 canonical cities | 13 city strings | 4 canonical cities |
+| **Refund Rows (`-R` suffix)** | 10,005 | Linked `REPLACE(order_id, '-R', '')` to base order for `net_gmv` | 10,005 separate negative rows | 316,981 delivered orders netted |
+| **Cancelled Orders** | 8,661 | Excluded `status = 'CANCELLED'` from `delivered_orders` | 335,647 unique rows | 316,981 delivered orders |
+| **Missing or Negative `delivered_minutes`** | 0 | Validated non-null, non-negative delivery durations | 0 invalid durations | 316,981 valid durations |
 
 ---
 
@@ -50,43 +52,42 @@
 
 ## M3. The 12 Business Questions (Answer Table)
 
-| # | Question | Answer |
-| :--- | :--- | :--- |
-| 1 | Delivered orders after cleaning (all 16 weeks) | **316,981** |
-| 2 | Net GMV by city since launch (ranked) | **1. Bengaluru (₹32,123,771.74), 2. Mumbai (₹29,164,027.49), 3. Gurugram (₹17,017,372.66), 4. Hyderabad (₹16,815,852.52)** |
-| 3 | Share of orders since launch that are night orders | **16.89%** |
-| 4 | Average Order Value (GMV) since launch | **Day: ₹575.30 \| Night: ₹475.08** |
-| 5 | On-time % since launch | **Night: 80.31% \| Day: 66.58%** |
-| 6 | Contribution margin per order since launch | **Day: +₹94.88 \| Night: -₹24.36** |
-| 7 | City with most negative CM per night order | **Hyderabad (-₹54.67)** |
-| 8 | Night repeat rate (2+ night orders since launch) | **85.72%** (7,687 / 8,968 customers) |
-| 9 | Refund rate (refunded GMV % of GMV) since launch | **Day: 1.81% \| Night: 2.72%** |
-| 10 | Duplicate order rows removed (non-test) | **3,685** |
-| 11 | Raw rows with timestamps in UTC (`legacy_pos`) | **102,224** |
-| 12 | Experiment: night orders/user & % lift | **Free Delivery: 0.7467 \| Control: 0.6501 \| Lift: +14.85%** |
-
-*(All reproducible DuckDB SQL queries are in `sql/business_queries.sql`, `src/analytics.py`, and `src/metrics.py`.)*
+| # | Question | Answer | Query used |
+| :--- | :--- | :--- | :--- |
+| 1 | Delivered orders after cleaning (all 16 weeks) | **316,981** | `SELECT COUNT(*) FROM delivered_orders;` |
+| 2 | Net GMV by city since launch (ranked) | **1. Bengaluru (₹32,123,771.74), 2. Mumbai (₹29,164,027.49), 3. Gurugram (₹17,017,372.66), 4. Hyderabad (₹16,815,852.52)** | `SELECT city, ROUND(SUM(net_gmv), 2) FROM delivered_orders WHERE since_launch = TRUE GROUP BY city ORDER BY 2 DESC;` |
+| 3 | Share of orders since launch that are night orders | **16.89%** | `SELECT ROUND(100.0 * SUM(CASE WHEN hour_band = 'Night' THEN 1 ELSE 0 END) / COUNT(*), 2) FROM delivered_orders WHERE since_launch = TRUE;` |
+| 4 | Average Order Value (GMV) since launch | **Day: ₹575.30 \| Night: ₹475.08** | `SELECT hour_band, ROUND(AVG(gmv), 2) FROM delivered_orders WHERE since_launch = TRUE GROUP BY hour_band;` |
+| 5 | On-time % since launch | **Night: 80.31% \| Day: 66.58%** | `SELECT hour_band, ROUND(100.0 * AVG(is_on_time), 2) FROM delivered_orders WHERE since_launch = TRUE GROUP BY hour_band;` |
+| 6 | Contribution margin per order since launch | **Day: +₹94.88 \| Night: -₹24.36** | `SELECT hour_band, ROUND((SUM(net_revenue - rider_cost - packaging_cost) - CASE WHEN hour_band='Night' THEN 2060800.0 ELSE 0.0 END)/COUNT(*), 2) FROM delivered_orders WHERE since_launch=TRUE GROUP BY hour_band;` |
+| 7 | City with most negative CM per night order | **Hyderabad (-₹54.67)** | `SELECT city, ROUND((SUM(net_revenue - rider_cost - packaging_cost) - 515200.0)/COUNT(*), 2) FROM delivered_orders WHERE since_launch=TRUE AND hour_band='Night' GROUP BY city ORDER BY 2 ASC LIMIT 1;` |
+| 8 | Night repeat rate (2+ night orders since launch) | **85.72%** (7,687 / 8,968 customers) | `WITH cn AS (SELECT customer_id, COUNT(*) AS n FROM delivered_orders WHERE since_launch=TRUE AND hour_band='Night' GROUP BY customer_id) SELECT ROUND(100.0*SUM(CASE WHEN n>=2 THEN 1 ELSE 0 END)/COUNT(*), 2) FROM cn;` |
+| 9 | Refund rate (refunded GMV % of GMV) since launch | **Day: 1.81% \| Night: 2.72%** | `SELECT hour_band, ROUND(100.0 * SUM(refunded_gmv) / SUM(gmv), 2) FROM delivered_orders WHERE since_launch = TRUE GROUP BY hour_band;` |
+| 10 | Duplicate order rows removed (non-test) | **3,685** | `SELECT COUNT(*) - COUNT(DISTINCT order_id) FROM raw_orders WHERE LOWER(is_test) != 'true';` |
+| 11 | Raw rows with timestamps in UTC (`legacy_pos`) | **102,224** | `SELECT COUNT(*) FROM raw_orders WHERE source_system = 'legacy_pos';` |
+| 12 | Experiment: night orders/user & % lift | **Free Delivery: 0.7467 \| Control: 0.6501 \| Lift: +14.85%** | `WITH uo AS (SELECT e.customer_id, e.experiment_group, COUNT(d.order_id) AS n FROM experiment_assignment e LEFT JOIN delivered_orders d ON e.customer_id=d.customer_id AND d.since_launch=TRUE AND d.hour_band='Night' GROUP BY 1,2) SELECT experiment_group, ROUND(AVG(n), 4) FROM uo GROUP BY 1;` |
 
 ---
 
 ## M4. Experiment Readout (Strict Customer-Level Inference, Welch's t-test)
 
-- **Randomization / SRM Check:** 21,098 (`free_delivery`) vs. 20,902 (`control`), $\chi^2 = 0.9147$, $p = 0.3389$ (no SRM). Zero-order users are included in all assigned-user denominators.
+- **Randomization / SRM Check:** 21,098 (`free_delivery`) vs. 20,902 (`control`), $\chi^2 = 0.9147$, $p = 0.3389$ (no SRM). Zero-order users are included in all assigned-user denominators so multiple orders per customer are not treated as independent observations.
+- **Pre-Period Placebo Check (Weeks 1–8):** `3.4076` vs. `3.4141` orders/user (`-0.19%`, 95% CI `[-0.0648, +0.0517]`, $p = 0.8257$), confirming baseline balance prior to launch.
 - **Night Conversion Rate:** 21.53% vs. 21.18% (+1.67%, 95% CI `[-0.0043, +0.0114]`, $p = 0.377$, not significant).
 - **Night Orders / Assigned User:** 0.7467 vs. 0.6501 (+14.85%, 95% CI `[+0.0670, +0.1262]`, $p = 1.66 \times 10^{-10}$).
 - **Night Net Revenue / Assigned User:** ₹74.24 vs. ₹80.70 (-8.00%, 95% CI `[-9.85, -3.07]`, $p = 1.90 \times 10^{-4}$).
 - **Night Var. Margin / Assigned User:** ₹25.71 vs. ₹38.44 (-33.13%, 95% CI `[-14.35, -11.12]`, $p = 7.31 \times 10^{-54}$).
 - **Night Contribution Margin / Assigned User (incl. ₹49.07/user fixed night-store cost):** -₹23.36 vs. -₹10.62 (Abs Lift: `-₹12.73/user`, $p = 7.31 \times 10^{-54}$).
 - **Customer Avg Basket (Buyers, 1 unit/customer):** ₹473.89 vs. ₹474.34 (-0.09%, 95% CI `[-6.45, +5.56]`, $p = 0.884$, not significant).
-- **Descriptive Order-Level Averages (not independent tests due to within-user clustering):** Free Delivery AOV ₹475.54, Var Margin/Order ₹34.43 vs. Control AOV ₹474.54, Var Margin/Order ₹59.13.
-- **Novelty Effect:** Weekly lift decayed monotonically from **+36.57% (Week 9)** → **+27.19% (W10)** → **+12.05% (W11)** → **+14.42% (W12)** → **+10.19% (W13)** → **+12.51% (W14)** → **+7.47% (W15)** → **-0.03% (W16)**.
+- **Novelty Decay & Regression:** Weekly lift decayed at **-4.26% per week** ($R^2 = 0.8145$, $p = 0.00215$): **+36.57% (W9)** → **+27.19% (W10)** → **+12.05% (W11)** → **+14.42% (W12)** → **+10.19% (W13)** → **+12.51% (W14)** → **+7.47% (W15, 95% CI `[-0.37%, +15.26%]`, $p = 0.062$)** → **-0.03% (W16, 95% CI `[-7.47%, +7.47%]`, $p = 0.994$)**. Late weeks are not significantly different from zero.
+- **Uncertainty & Limitations:** The 8-week post-launch window does not measure long-term retention beyond Week 16, and results from these 4 cities may not generalize to smaller Tier-2/3 markets.
 
 ---
 
 ## M7. AI Judgment
 
-- **Where AI helped:** Rapidly scaffolding the DuckDB cleaning pipeline, automating the 13-city normalization and UTC-to-IST timezone conversion, implementing DuckDB AST-based SQL security (`json_serialize_sql`), and building the 6-page Streamlit dashboard.
-- **How I checked it:** Verified every row count before/after cleaning (`340,249` → `339,332` → `335,647` → `316,981` delivered), cross-checked `REFUNDED` `-R` order IDs against base orders, and validated Welch-Satterthwaite degrees of freedom and SRM ($\chi^2$) with `scipy.stats`.
-- **Where it was caught and corrected:**
-  1. Early experiment readout ran an independent-samples t-test on order-level rows (`n = 29,343`), which violated customer-level independence; corrected to strictly customer-level inference (`n = 42,000` assigned users, plus customer-level buyer AOV).
-  2. Early regex-based SQL validation could be bypassed via quoted identifiers or nested queries; replaced with DuckDB's native AST parser (`json_serialize_sql`).
+- **Where AI helped:** I used AI to scaffold the DuckDB ingestion and cleaning pipeline (`src/cleaning.py`), draft the 12 SQL queries in `sql/business_queries.sql`, implement Welch-Satterthwaite confidence intervals (`src/experiment.py`), and build the 7-page Streamlit dashboard (`app.py`).
+- **How I checked it:**
+  1. **Row-count & SQL hand-recomputation:** I independently verified every cleaning step in DuckDB (`340,249` raw → `339,332` non-test → `335,647` deduplicated → `316,981` delivered) and confirmed `6,776` `legacy_pos` orders had UTC hours `00–03` that shifted into Day IST upon `+05:30` conversion.
+  2. **Automated unit & integration tests:** I ran `pytest -v` (`tests/test_platform.py`) to verify all 12 SQL queries return non-null results, check fixed night-store cost allocation (`₹2,060,800`), and cross-check Welch's t-tests across all 10 filter scenarios.
+- **One place AI was wrong:** In the initial version, the AI-generated experiment readout ran an independent-samples t-test on **order-level rows** (`n = 29,343`) instead of **customer-level rows** (`n = 42,000` assigned users), and used regex-only SQL validation that could be bypassed via quoted identifiers (`"raw_orders"`). I caught both during review, rewrote `src/experiment.py` to aggregate at the `customer_id` level (including zero-order users), and replaced regex table checks in `genai/query_tools.py` with DuckDB's native AST parser (`json_serialize_sql`).
