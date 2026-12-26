@@ -5,7 +5,28 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from src.metrics import get_night_window_metadata
+from src.metrics import CANONICAL_CITIES, get_night_window_metadata
+
+EXPERIMENT_GROUPS = {"free_delivery", "control"}
+
+
+def _normalize_city_list(city: str | list[str] | None) -> list[str]:
+    if not city or city == "All":
+        return []
+    items = [city] if isinstance(city, str) else list(city)
+    cleaned = [c for c in items if c and c != "All"]
+    for c in cleaned:
+        if c not in CANONICAL_CITIES:
+            raise ValueError(f"Invalid city '{c}'. Must be one of {sorted(CANONICAL_CITIES)}.")
+    return cleaned
+
+
+def _validate_exp_group(experiment_group: str | None) -> str | None:
+    if not experiment_group or experiment_group == "All":
+        return None
+    if experiment_group not in EXPERIMENT_GROUPS:
+        raise ValueError(f"Invalid experiment_group '{experiment_group}'.")
+    return experiment_group
 
 
 def _welch_df(var_a: float, n_a: int, var_b: float, n_b: int) -> float:
@@ -66,19 +87,21 @@ def _welch_row(metric: str, a: np.ndarray, b: np.ndarray) -> dict:
 
 
 def _build_order_where(
-    city: str = "All",
+    city: str | list[str] = "All",
     start_date: str | None = None,
     end_date: str | None = None,
     week_range: tuple[int, int] = (9, 16),
     since_launch_only: bool = True,
     hour_band: str = "All",
 ) -> str:
-    """Build a clean WHERE clause scoped strictly to delivered_orders alias `d`."""
+    """Build a clean WHERE clause scoped strictly to delivered_orders alias `d` using whitelisted values."""
     clauses = [f"d.week_num BETWEEN {int(week_range[0])} AND {int(week_range[1])}"]
     if start_date and end_date:
         clauses.append(f"d.order_date BETWEEN DATE '{start_date}' AND DATE '{end_date}'")
-    if city and city != "All":
-        clauses.append(f"d.city = '{city}'")
+    cities = _normalize_city_list(city)
+    if cities:
+        in_list = ", ".join(f"'{c}'" for c in cities)
+        clauses.append(f"d.city IN ({in_list})")
     if since_launch_only:
         clauses.append("d.since_launch = TRUE")
     if hour_band == "Day":
@@ -90,7 +113,7 @@ def _build_order_where(
 
 def run_experiment_analysis(
     con: duckdb.DuckDBPyConnection,
-    city: str = "All",
+    city: str | list[str] = "All",
     start_date: str | None = None,
     end_date: str | None = None,
     week_range: tuple[int, int] = (9, 16),
@@ -98,7 +121,7 @@ def run_experiment_analysis(
     experiment_group: str = "All",
     hour_band: str = "All",
 ) -> dict:
-    """Run customer-level inferential tests (including zero-order users and CM/user), SRM, city breakdown, and weekly novelty."""
+    """Run customer-level inferential tests, pre-period placebo, SRM, city breakdown, and weekly novelty decay."""
     order_where = _build_order_where(
         city=city,
         start_date=start_date,
@@ -108,11 +131,15 @@ def run_experiment_analysis(
         hour_band=hour_band,
     )
 
+    cities = _normalize_city_list(city)
+    valid_exp = _validate_exp_group(experiment_group)
+
     outer_clauses = []
-    if city and city != "All":
-        outer_clauses.append(f"c.city = '{city}'")
-    if experiment_group and experiment_group != "All":
-        outer_clauses.append(f"e.experiment_group = '{experiment_group}'")
+    if cities:
+        in_list = ", ".join(f"'{c}'" for c in cities)
+        outer_clauses.append(f"c.city IN ({in_list})")
+    if valid_exp:
+        outer_clauses.append(f"e.experiment_group = '{valid_exp}'")
     outer_where = f"WHERE {' AND '.join(outer_clauses)}" if outer_clauses else ""
 
     df_users = con.execute(
@@ -139,18 +166,25 @@ def run_experiment_analysis(
         """
     ).df()
 
-    # Allocate fixed night-store cost equally across assigned users in scope for Contribution Margin / Assigned User
     meta = get_night_window_metadata(
         con,
-        city=city,
+        city=cities[0] if len(cities) == 1 else "All",
         start_date=start_date,
         end_date=end_date,
         week_range=week_range,
         since_launch_only=since_launch_only,
         hour_band=hour_band,
     )
+    if len(cities) > 1:
+        num_stores = con.execute(
+            f"SELECT COUNT(*) FROM stores WHERE night_enabled = TRUE AND city IN ({', '.join(repr(c) for c in cities)})"
+        ).fetchone()[0]
+        total_fixed = meta["num_nights"] * num_stores * meta["night_store_cost_per_night"]
+    else:
+        total_fixed = meta["total_night_store_cost"]
+
     n_total_users = len(df_users)
-    fixed_per_user = (meta["total_night_store_cost"] / n_total_users) if n_total_users > 0 else 0.0
+    fixed_per_user = (total_fixed / n_total_users) if n_total_users > 0 else 0.0
     df_users["contribution_margin"] = df_users["var_margin"] - fixed_per_user
 
     fd = df_users[df_users["experiment_group"] == "free_delivery"]
@@ -161,7 +195,25 @@ def run_experiment_analysis(
     else:
         chi2_srm, p_srm = 0.0, 1.0
 
-    # Customer-level AOV among converting buyers (1 independent observation per buyer)
+    # Pre-period placebo check (Weeks 1-8 before launch)
+    pre_df = con.execute(
+        f"""
+        SELECT
+            e.customer_id,
+            e.experiment_group,
+            COUNT(d.order_id) AS pre_orders
+        FROM experiment_assignment e
+        JOIN customers c ON e.customer_id = c.customer_id
+        LEFT JOIN delivered_orders d
+            ON e.customer_id = d.customer_id AND d.since_launch = FALSE
+        {outer_where}
+        GROUP BY e.customer_id, e.experiment_group
+        """
+    ).df()
+    pre_fd = pre_df[pre_df["experiment_group"] == "free_delivery"]["pre_orders"].values
+    pre_ctrl = pre_df[pre_df["experiment_group"] == "control"]["pre_orders"].values
+    placebo_row = _welch_row("Pre-Period Orders / User (W1–W8 Placebo)", pre_fd, pre_ctrl)
+
     fd_buyers = fd["customer_avg_basket"].dropna().values
     ctrl_buyers = ctrl["customer_avg_basket"].dropna().values
 
@@ -175,8 +227,7 @@ def run_experiment_analysis(
         _welch_row("Customer Avg Basket (Buyers, ₹)", fd_buyers, ctrl_buyers),
     ]
 
-    # Descriptive order-level averages (not used for independent-sample p-values due to within-user clustering)
-    exp_filter = f"AND e.experiment_group = '{experiment_group}'" if experiment_group and experiment_group != "All" else ""
+    exp_filter = f"AND e.experiment_group = '{valid_exp}'" if valid_exp else ""
     desc_orders = con.execute(
         f"""
         SELECT
@@ -208,33 +259,67 @@ def run_experiment_analysis(
             "Var Margin p-val": r_vm["p-value"],
         })
 
-    wk_df = con.execute(
+    # Weekly novelty with per-week 95% CI & regression decay test
+    wk_user_df = con.execute(
         f"""
-        SELECT d.week_num, e.experiment_group, COUNT(d.order_id) AS orders
+        SELECT
+            d.week_num,
+            e.customer_id,
+            e.experiment_group,
+            COUNT(d.order_id) AS orders
         FROM delivered_orders d
         JOIN experiment_assignment e ON d.customer_id = e.customer_id
         WHERE {order_where} {exp_filter}
-        GROUP BY d.week_num, e.experiment_group
-        ORDER BY d.week_num
+        GROUP BY d.week_num, e.customer_id, e.experiment_group
         """
     ).df()
-    if not wk_df.empty:
-        piv = wk_df.pivot(index="week_num", columns="experiment_group", values="orders").fillna(0).reset_index()
-        if "free_delivery" in piv.columns and "control" in piv.columns and len(fd) > 0 and len(ctrl) > 0:
-            piv["fd_per_user"] = piv["free_delivery"] / len(fd)
-            piv["ctrl_per_user"] = piv["control"] / len(ctrl)
-            piv["lift_pct"] = 100.0 * (piv["fd_per_user"] - piv["ctrl_per_user"]) / piv["ctrl_per_user"].replace(0, np.nan)
-        else:
-            piv["lift_pct"] = 0.0
+
+    wk_rows = []
+    if not wk_user_df.empty and len(fd) > 0 and len(ctrl) > 0:
+        fd_ids = set(fd["customer_id"])
+        ctrl_ids = set(ctrl["customer_id"])
+        for wk in sorted(wk_user_df["week_num"].unique()):
+            sub = wk_user_df[wk_user_df["week_num"] == wk]
+            counts = dict(zip(sub["customer_id"], sub["orders"]))
+            a_vec = np.array([counts.get(cid, 0) for cid in fd_ids], dtype=float)
+            b_vec = np.array([counts.get(cid, 0) for cid in ctrl_ids], dtype=float)
+            w_res = _welch_row(f"Week {wk}", a_vec, b_vec)
+            ctrl_mean = w_res["Control"]
+            ci_low_pct = (100.0 * w_res["95% CI Low"] / ctrl_mean) if ctrl_mean > 0 else 0.0
+            ci_high_pct = (100.0 * w_res["95% CI High"] / ctrl_mean) if ctrl_mean > 0 else 0.0
+            wk_rows.append({
+                "week_num": int(wk),
+                "free_delivery": int(a_vec.sum()),
+                "control": int(b_vec.sum()),
+                "fd_per_user": w_res["Free Delivery"],
+                "ctrl_per_user": ctrl_mean,
+                "lift_pct": w_res["Rel Lift (%)"],
+                "ci_low_pct": round(ci_low_pct, 2),
+                "ci_high_pct": round(ci_high_pct, 2),
+                "p_value": w_res["p-value"],
+                "significant": w_res["Significant (p<0.05)"],
+            })
+    piv = pd.DataFrame(wk_rows) if wk_rows else pd.DataFrame(columns=["week_num", "lift_pct", "ci_low_pct", "ci_high_pct", "p_value", "significant"])
+
+    if len(piv) >= 3:
+        reg = stats.linregress(piv["week_num"].values, piv["lift_pct"].values)
+        decay_test = {
+            "slope_pct_per_week": round(float(reg.slope), 2),
+            "r_squared": round(float(reg.rvalue ** 2), 4),
+            "p_value": float(reg.pvalue),
+            "is_decaying": bool(reg.slope < 0 and reg.pvalue < 0.05),
+        }
     else:
-        piv = pd.DataFrame(columns=["week_num", "lift_pct"])
+        decay_test = {"slope_pct_per_week": 0.0, "r_squared": 0.0, "p_value": 1.0, "is_decaying": False}
 
     return {
         "srm": {"fd_n": len(fd), "ctrl_n": len(ctrl), "chi2": float(chi2_srm), "p_value": float(p_srm)},
+        "placebo": placebo_row,
         "summary": pd.DataFrame(summary_rows),
         "descriptive_orders": desc_orders,
         "city_breakdown": pd.DataFrame(city_rows),
         "weekly_novelty": piv,
+        "decay_test": decay_test,
     }
 
 
@@ -248,6 +333,7 @@ def get_dynamic_experiment_recommendation(exp: dict) -> dict:
     cm_row = s.loc["Night Contribution Margin / Assigned User (₹)"]
     ord_row = s.loc["Night Orders / Assigned User"]
     nov = exp.get("weekly_novelty")
+    decay = exp.get("decay_test", {})
 
     cm_diff = float(cm_row["Abs Lift"])
     cm_ci_low = float(cm_row["95% CI Low"])
@@ -262,7 +348,11 @@ def get_dynamic_experiment_recommendation(exp: dict) -> dict:
     if nov is not None and len(nov) >= 2 and "lift_pct" in nov.columns:
         w1, w_last = int(nov["week_num"].iloc[0]), int(nov["week_num"].iloc[-1])
         l1, l_last = float(nov["lift_pct"].iloc[0]), float(nov["lift_pct"].iloc[-1])
-        nov_text = f" Weekly order lift moved from {l1:+.2f}% (Week {w1}) to {l_last:+.2f}% (Week {w_last})."
+        p_last = float(nov["p_value"].iloc[-1]) if "p_value" in nov.columns else 1.0
+        nov_text = (
+            f" Weekly lift decayed from {l1:+.2f}% (Week {w1}) to {l_last:+.2f}% (Week {w_last}, p={p_last:.3f}); "
+            f"regression slope = {decay.get('slope_pct_per_week', 0.0):+.2f}%/wk (p={decay.get('p_value', 1.0):.4f})."
+        )
 
     if cm_sig and cm_diff < 0:
         decision = "REJECT Rollout"
