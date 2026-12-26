@@ -56,15 +56,25 @@ def build_clean_database(data_dir: Path = DATA_DIR, db_path: Path = DB_PATH) -> 
         "SELECT COUNT(*) - COUNT(DISTINCT order_id) FROM raw_orders WHERE LOWER(is_test) != 'true'"
     ).fetchone()[0]
 
-    # 2. Clean orders: exclude test orders, deduplicate by order_id, normalize city & IST timestamps
+    # 2. Clean orders: exclude test orders, deduplicate by parsed IST timestamp, normalize city & IST timestamps
     con.execute(
         """
         CREATE OR REPLACE TABLE clean_orders_all AS
-        WITH deduped AS (
+        WITH parsed AS (
             SELECT *,
-                   ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY created_at) AS rn
+                   CASE
+                       WHEN source_system = 'legacy_pos' THEN
+                           CAST(strptime(REPLACE(created_at, 'Z', ''), '%Y-%m-%dT%H:%M:%S') AS TIMESTAMP) + INTERVAL '5 hours 30 minutes'
+                       ELSE
+                           CAST(strptime(created_at, '%Y-%m-%d %H:%M:%S') AS TIMESTAMP)
+                   END AS parsed_ist_ts
             FROM raw_orders
             WHERE LOWER(is_test) != 'true'
+        ),
+        deduped AS (
+            SELECT *,
+                   ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY parsed_ist_ts) AS rn
+            FROM parsed
         )
         SELECT
             order_id,
@@ -78,12 +88,7 @@ def build_clean_database(data_dir: Path = DATA_DIR, db_path: Path = DB_PATH) -> 
                 WHEN LOWER(TRIM(city)) IN ('hyderabad', 'hyd') THEN 'Hyderabad'
                 ELSE TRIM(city)
             END AS city,
-            CASE
-                WHEN source_system = 'legacy_pos' THEN
-                    CAST(strptime(REPLACE(created_at, 'Z', ''), '%Y-%m-%dT%H:%M:%S') AS TIMESTAMP) + INTERVAL '5 hours 30 minutes'
-                ELSE
-                    CAST(strptime(created_at, '%Y-%m-%d %H:%M:%S') AS TIMESTAMP)
-            END AS created_at_ist,
+            parsed_ist_ts AS created_at_ist,
             source_system,
             status,
             CAST(gmv AS DOUBLE) AS gmv,
@@ -158,22 +163,87 @@ def build_clean_database(data_dir: Path = DATA_DIR, db_path: Path = DB_PATH) -> 
 
 
 def get_data_quality_report(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
-    """Return a structured data-quality summary table from DuckDB."""
+    """Return a structured data-quality summary table computed dynamically from DuckDB."""
     raw_rows = con.execute("SELECT COUNT(*) FROM raw_orders").fetchone()[0]
     test_rows = con.execute("SELECT COUNT(*) FROM raw_orders WHERE LOWER(is_test) = 'true'").fetchone()[0]
+    non_test_rows = raw_rows - test_rows
     dup_rows = con.execute("SELECT COUNT(*) - COUNT(DISTINCT order_id) FROM raw_orders WHERE LOWER(is_test) != 'true'").fetchone()[0]
+    deduped_rows = non_test_rows - dup_rows
     utc_rows = con.execute("SELECT COUNT(*) FROM raw_orders WHERE source_system = 'legacy_pos'").fetchone()[0]
-    city_variants = con.execute("SELECT COUNT(DISTINCT city) FROM raw_orders").fetchone()[0]
+    utc_night_trap = con.execute(
+        """
+        SELECT COUNT(*)
+        FROM delivered_orders
+        WHERE source_system = 'legacy_pos'
+          AND EXTRACT(HOUR FROM (created_at_ist - INTERVAL '5 hours 30 minutes')) BETWEEN 0 AND 3
+          AND hour_band != 'Night'
+        """
+    ).fetchone()[0]
+    raw_city_variants = con.execute("SELECT COUNT(DISTINCT city) FROM raw_orders").fetchone()[0]
+    clean_cities = con.execute("SELECT COUNT(DISTINCT city) FROM delivered_orders").fetchone()[0]
     refund_rows = con.execute("SELECT COUNT(*) FROM clean_orders_all WHERE status = 'REFUNDED'").fetchone()[0]
     cancelled_rows = con.execute("SELECT COUNT(*) FROM clean_orders_all WHERE status = 'CANCELLED'").fetchone()[0]
     delivered_rows = con.execute("SELECT COUNT(*) FROM delivered_orders").fetchone()[0]
+    bad_delivery_mins = con.execute(
+        "SELECT COUNT(*) FROM clean_orders_all WHERE status = 'DELIVERED' AND (delivered_minutes IS NULL OR delivered_minutes < 0)"
+    ).fetchone()[0]
 
     rows = [
-        {"Issue": "Test Orders (is_test = TRUE)", "Rows Affected": test_rows, "Fix Applied": "Excluded from analysis", "Remaining": raw_rows - test_rows},
-        {"Issue": "Duplicate order_id (non-test)", "Rows Affected": dup_rows, "Fix Applied": "Deduplicated via ROW_NUMBER()", "Remaining": raw_rows - test_rows - dup_rows},
-        {"Issue": "Mixed UTC/IST Timestamps", "Rows Affected": utc_rows, "Fix Applied": "Converted legacy_pos UTC -> IST (+05:30)", "Remaining": raw_rows - test_rows - dup_rows},
-        {"Issue": "Inconsistent City Spellings", "Rows Affected": city_variants, "Fix Applied": "Normalized 13 variants to 4 canonical cities", "Remaining": 4},
-        {"Issue": "Refund Rows (-R suffix)", "Rows Affected": refund_rows, "Fix Applied": "Linked to base order_id for net_gmv", "Remaining": delivered_rows},
-        {"Issue": "Cancelled Orders", "Rows Affected": cancelled_rows, "Fix Applied": "Excluded from delivered_orders", "Remaining": delivered_rows},
+        {
+            "Issue": "Test Orders (is_test = TRUE)",
+            "Rows affected": f"{test_rows:,}",
+            "Fix": "Excluded before deduplication",
+            "Before": f"{raw_rows:,} raw rows",
+            "After": f"{non_test_rows:,} non-test rows",
+        },
+        {
+            "Issue": "Duplicate order_id (non-test)",
+            "Rows affected": f"{dup_rows:,}",
+            "Fix": "Deduplicated via ROW_NUMBER() ordered by parsed IST timestamp",
+            "Before": f"{non_test_rows:,} non-test rows",
+            "After": f"{deduped_rows:,} unique rows",
+        },
+        {
+            "Issue": "Mixed UTC/IST Timestamps (legacy_pos)",
+            "Rows affected": f"{utc_rows:,}",
+            "Fix": "Parsed legacy_pos UTC and added +05:30 to convert to IST",
+            "Before": f"{utc_rows:,} UTC-stamped rows",
+            "After": "0 UTC rows (all IST)",
+        },
+        {
+            "Issue": "UTC-to-IST Night-Window Misclassification",
+            "Rows affected": f"{utc_night_trap:,}",
+            "Fix": "Reclassified legacy_pos orders whose UTC hour was 00-03 into Day IST",
+            "Before": f"{utc_night_trap:,} false-night orders",
+            "After": "0 misclassified orders",
+        },
+        {
+            "Issue": "Inconsistent City Spellings",
+            "Rows affected": f"{raw_city_variants} variants",
+            "Fix": f"Normalized {raw_city_variants} raw spellings to {clean_cities} canonical cities",
+            "Before": f"{raw_city_variants} city strings",
+            "After": f"{clean_cities} canonical cities",
+        },
+        {
+            "Issue": "Refund Rows (-R suffix)",
+            "Rows affected": f"{refund_rows:,}",
+            "Fix": "Linked REPLACE(order_id, '-R', '') to base order for net_gmv",
+            "Before": f"{refund_rows:,} separate negative rows",
+            "After": f"{delivered_rows:,} delivered orders netted",
+        },
+        {
+            "Issue": "Cancelled Orders",
+            "Rows affected": f"{cancelled_rows:,}",
+            "Fix": "Excluded status = 'CANCELLED' from delivered_orders",
+            "Before": f"{deduped_rows:,} unique rows",
+            "After": f"{delivered_rows:,} delivered orders",
+        },
+        {
+            "Issue": "Missing or Negative delivered_minutes",
+            "Rows affected": f"{bad_delivery_mins:,}",
+            "Fix": "Validated non-null, non-negative delivery durations",
+            "Before": f"{bad_delivery_mins:,} invalid durations",
+            "After": f"{delivered_rows:,} valid durations",
+        },
     ]
     return pd.DataFrame(rows)

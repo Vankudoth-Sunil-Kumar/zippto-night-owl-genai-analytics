@@ -49,7 +49,8 @@ def test_delivered_orders_and_12_questions(db_con):
     assert len(qs) == 12
     assert qs[0]["Answer"] == "316,981"
     dq = get_data_quality_report(db_con)
-    assert len(dq) == 6
+    assert len(dq) == 8
+    assert list(dq.columns) == ["Issue", "Rows affected", "Fix", "Before", "After"]
 
 
 def test_unit_economics_and_week_date_cost_sync(db_con):
