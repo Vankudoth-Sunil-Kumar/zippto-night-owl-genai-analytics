@@ -3,7 +3,10 @@
 import duckdb
 import numpy as np
 import pandas as pd
+from scipy import stats
 
+from src.experiment import _welch_row
+from src.filters import EXPERIMENT_GROUPS, _normalize_cities
 from src.metrics import get_city_night_economics, get_unit_economics_by_band
 
 
@@ -196,19 +199,39 @@ def get_customer_intelligence(con: duckdb.DuckDBPyConnection, where_sql: str = "
         """
     ).df()
 
-    return {"segments": seg_df, "frequency": freq_df}
+    cust_raw = con.execute(
+        f"""
+        SELECT
+            d.customer_id,
+            SUM(CASE WHEN d.hour_band = 'Day' THEN 1 ELSE 0 END) AS day_orders,
+            MAX(CASE WHEN d.hour_band = 'Night' THEN 1 ELSE 0 END) AS is_night_user
+        FROM delivered_orders d
+        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+        WHERE {where_sql}
+        GROUP BY d.customer_id
+        """
+    ).df()
+    na_vec = cust_raw[cust_raw["is_night_user"] == 1]["day_orders"].values
+    do_vec = cust_raw[cust_raw["is_night_user"] == 0]["day_orders"].values
+    day_orders_test = _welch_row("Day Orders / User (Night-Active vs Day-Only)", na_vec, do_vec)
+
+    return {"segments": seg_df, "frequency": freq_df, "day_orders_test": day_orders_test}
 
 
 def get_night_demand_forecast(
     con: duckdb.DuckDBPyConnection,
-    city: str = "All",
+    city: str | list[str] = "All",
     experiment_group: str = "All",
 ) -> pd.DataFrame:
-    """Linear trend 4-week forecast for night orders (Weeks 17-20) scoped to city and experiment group."""
+    """Linear trend 4-week forecast (Weeks 17-20) with 95% prediction intervals."""
     clauses = ["d.since_launch = TRUE", "d.hour_band = 'Night'"]
-    if city and city != "All":
-        clauses.append(f"d.city = '{city}'")
-    if experiment_group and experiment_group != "All":
+    cities = _normalize_cities(city)
+    if cities:
+        in_list = ", ".join(f"'{c}'" for c in cities)
+        clauses.append(f"d.city IN ({in_list})")
+    if experiment_group and experiment_group not in ("All", "Both"):
+        if experiment_group not in EXPERIMENT_GROUPS:
+            raise ValueError(f"Invalid experiment_group '{experiment_group}'.")
         clauses.append(f"e.experiment_group = '{experiment_group}'")
     where_clause = " AND ".join(clauses)
 
@@ -222,15 +245,37 @@ def get_night_demand_forecast(
         ORDER BY d.week_num
         """
     ).df()
-    if len(hist) < 2:
+    if len(hist) < 3:
         hist["type"] = "Actual"
+        hist["pi_low"] = hist["orders"]
+        hist["pi_high"] = hist["orders"]
         return hist
-    z = np.polyfit(hist["week_num"], hist["orders"], 1)
-    p = np.poly1d(z)
-    fut = pd.DataFrame({
-        "week_num": [17, 18, 19, 20],
-        "orders": [max(0, int(round(p(w)))) for w in [17, 18, 19, 20]],
-        "type": "Forecast",
-    })
+
+    x = hist["week_num"].values.astype(float)
+    y = hist["orders"].values.astype(float)
+    n = len(x)
+    slope, intercept = np.polyfit(x, y, 1)
+    y_hat = slope * x + intercept
+    s_err = float(np.sqrt(np.sum((y - y_hat) ** 2) / (n - 2)))
+    x_mean = float(np.mean(x))
+    s_xx = float(np.sum((x - x_mean) ** 2))
+    t_crit = float(stats.t.ppf(0.975, n - 2))
+
+    fut_weeks = np.array([17, 18, 19, 20], dtype=float)
+    fut_rows = []
+    for w in fut_weeks:
+        pred = slope * w + intercept
+        se_pred = s_err * np.sqrt(1.0 + 1.0 / n + ((w - x_mean) ** 2) / s_xx)
+        margin = t_crit * se_pred
+        fut_rows.append({
+            "week_num": int(w),
+            "orders": max(0, int(round(pred))),
+            "type": "Forecast",
+            "pi_low": max(0, int(round(pred - margin))),
+            "pi_high": max(0, int(round(pred + margin))),
+        })
+
     hist["type"] = "Actual"
-    return pd.concat([hist, fut], ignore_index=True)
+    hist["pi_low"] = hist["orders"]
+    hist["pi_high"] = hist["orders"]
+    return pd.concat([hist, pd.DataFrame(fut_rows)], ignore_index=True)

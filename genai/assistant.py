@@ -33,8 +33,10 @@ def get_openai_config() -> tuple[str, str]:
 def _format_scope_label(filter_context: dict | None) -> str:
     if not filter_context:
         return "Entire Dataset (Since Launch: Weeks 9–16, All Cities)"
+    city_val = filter_context.get("city", "All")
+    city_str = ", ".join(city_val) if isinstance(city_val, list) else str(city_val)
     return (
-        f"Active Dashboard Filters — City: `{filter_context.get('city', 'All')}`, "
+        f"Active Dashboard Filters — City: `{city_str}`, "
         f"Band: `{filter_context.get('hour_band', 'All')}`, "
         f"Experiment: `{filter_context.get('experiment_group', 'All')}`, "
         f"Weeks: `{filter_context.get('week_range', (9, 16))}`"
@@ -239,7 +241,7 @@ def _fallback_router(
             since_launch_only=since_launch,
             hour_band=band,
         )
-        if df.empty:
+        if df.empty or df["night_orders"].sum() == 0:
             return {
                 "mode": "Deterministic Fallback Mode (No LLM API Key)",
                 "is_live_llm": False,
@@ -257,7 +259,7 @@ def _fallback_router(
             "scope": scope_label,
             "answer": (
                 f"**City-Level Night Profitability:**\n"
-                f"- **Worst:** **{worst['city']}** loses **₹{worst['cm_per_night_order']:.2f}/order** (Total CM: **₹{worst['contribution_margin']:,.2f}** across **{int(worst['night_orders']):,}** orders).\n"
+                f"- **Worst:** **{worst['city']}** loses **₹{worst['cm_per_night_order']:.2f}/order** (Total CM: **₹{worst['contribution_margin']:,.2f}** across **{int(worst['night_orders']):,}** orders; break-even requires **+{worst['breakeven_extra_fee_per_order']:.2f}/order** fee or **{worst['breakeven_orders_per_store_night']:.1f}** orders/store-night).\n"
                 f"- **Best:** **{best['city']}** is closest to breakeven at **₹{best['cm_per_night_order']:.2f}/order** (Total CM: **₹{best['contribution_margin']:,.2f}** across **{int(best['night_orders']):,}** orders).\n\n"
                 f"**Recommendation:** Do not expand midnight delivery; pause low-density cities and focus on {best['city']}.\n\n{methodology}"
             ),

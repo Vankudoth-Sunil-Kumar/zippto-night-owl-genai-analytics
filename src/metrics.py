@@ -13,12 +13,15 @@ OBSERVATION_END_DATE = "2026-11-22"
 CANONICAL_CITIES = {"Bengaluru", "Mumbai", "Gurugram", "Hyderabad"}
 
 
-def _validate_city(city: str | None) -> str | None:
+def _validate_city(city: str | list[str] | None) -> list[str]:
     if not city or city == "All":
-        return None
-    if city not in CANONICAL_CITIES:
-        raise ValueError(f"Invalid city '{city}'. Must be one of {sorted(CANONICAL_CITIES)}.")
-    return city
+        return []
+    items = [city] if isinstance(city, str) else list(city)
+    cleaned = [c for c in items if c and c != "All"]
+    for c in cleaned:
+        if c not in CANONICAL_CITIES:
+            raise ValueError(f"Invalid city '{c}'. Must be one of {sorted(CANONICAL_CITIES)}.")
+    return cleaned
 
 
 def get_night_window_metadata(
@@ -51,10 +54,11 @@ def get_night_window_metadata(
     else:
         num_nights = (eff_end - eff_start).days + 1
 
-    valid_city = _validate_city(city)
-    if valid_city:
+    cities = _validate_city(city)
+    if cities:
+        in_list = ", ".join(f"'{c}'" for c in cities)
         num_night_stores = con.execute(
-            "SELECT COUNT(*) FROM stores WHERE night_enabled = TRUE AND city = ?", [valid_city]
+            f"SELECT COUNT(*) FROM stores WHERE night_enabled = TRUE AND city IN ({in_list})"
         ).fetchone()[0]
     else:
         num_night_stores = con.execute(
@@ -166,8 +170,8 @@ def get_city_night_economics(
             ]
         )
 
-    valid_city = _validate_city(city)
-    city_filter = f"AND s.city = '{valid_city}'" if valid_city else ""
+    cities = _validate_city(city)
+    city_filter = f"AND s.city IN ({', '.join(repr(c) for c in cities)})" if cities else ""
     num_nights = meta["num_nights"]
 
     return con.execute(
@@ -284,8 +288,8 @@ def get_store_economics(
         hour_band=hour_band,
     )
     fixed_per_store = meta["num_nights"] * NIGHT_STORE_COST_PER_NIGHT
-    valid_city = _validate_city(city)
-    city_filter = f"AND s.city = '{valid_city}'" if valid_city else ""
+    cities = _validate_city(city)
+    city_filter = f"AND s.city IN ({', '.join(repr(c) for c in cities)})" if cities else ""
 
     return con.execute(
         f"""
