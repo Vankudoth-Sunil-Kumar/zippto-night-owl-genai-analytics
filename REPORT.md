@@ -5,19 +5,19 @@
 
 ## M6. CFO Memo (1-Page Executive Summary)
 
-**To:** Chief Financial Officer, Zippto  
-**From:** Data Analytics  
-**Date:** December 22, 2026  
-**Decision:** **End the blanket free-delivery experiment immediately; keep Night Owl operational ONLY in Bengaluru and Mumbai (with a ₹29+ delivery fee or ₹499+ free-delivery threshold), and pause night operations in Hyderabad and Gurugram.**
+**Decision:** **End the blanket free-delivery experiment immediately; keep Night Owl open ONLY in Bengaluru and Mumbai with a +₹15 delivery fee (or ₹499+/₹529+ free-delivery cart threshold), and pause night operations in Hyderabad and Gurugram until order density doubles or stores consolidate.**
 
-### 3 Pieces of Evidence
-1. **Night orders lose ₹24.36 per order overall, driven by fixed store costs:** While night orders generate a positive variable margin of **+₹45.87/order** (₹110.87 net revenue minus ₹58.00 rider cost and ₹7.00 packaging), the **₹2,300/store/night** fixed cost across 16 night-enabled stores over 56 operating nights (`₹2,060,800` total) pushes net contribution margin to **-₹24.36/order** (vs. **+₹94.88/order** during the day).
-2. **Hyderabad (-₹54.67/order) and Gurugram (-₹53.49/order) drive the majority of losses:** Bengaluru (-₹4.69/order) and Mumbai (-₹12.34/order) are near breakeven and can turn profitable with modest volume or fee adjustments, whereas Hyderabad and Gurugram lack the order density to cover ₹2,300/night store overhead.
-3. **Free delivery destroys customer-level contribution margin with zero lasting lift:** Across `n = 42,000` randomized customers (including zero-order users; SRM $p = 0.3389$), free delivery lifted night orders/assigned user by **+14.85%** ($p = 1.66 \times 10^{-10}$), but **weekly lift decayed from +36.57% in Week 9 to -0.03% in Week 16** (novelty effect). Crucially, it **reduced Night Variable Margin / Assigned User by -33.13%** (₹25.71 vs. ₹38.44, $p = 7.31 \times 10^{-54}$) and **worsened Night Contribution Margin / Assigned User by -₹12.73/user** (-₹23.36 vs. -₹10.62), without improving conversion (+1.67%, $p = 0.377$) or customer-level buyer AOV (-0.09%, $p = 0.884$). Furthermore, night-active users do **not** order more during the day (3.44 vs. 3.97 day orders/user).
+### 3 Evidence Points
+1. **Night orders are variable-margin positive (+₹45.87/order) but net-contribution negative (-₹24.36/order) due to fixed store overhead:** Across 29,343 post-launch night orders, Net Revenue (`₹110.87/order`) minus Rider (`₹58.00`) and Packaging (`₹7.00`) yields `+₹45.87/order`, but `₹2,060,800` in fixed night-store costs (`16 stores × 56 nights × ₹2,300`) adds `₹70.23/order`, resulting in `-₹714,893.05` total net contribution (`src/metrics.py: get_unit_economics_by_band`).
+2. **Bengaluru (-₹4.69/order) and Mumbai (-₹12.34/order) are within reach of break-even, whereas Hyderabad (-₹54.67/order) and Gurugram (-₹53.49/order) are structurally unviable at 4 stores/city:** Bengaluru needs `+₹4.69/order` fee (or `₹498.65` cart GMV, or `49.49` vs `44.96` actual orders/store-night) and Mumbai needs `+₹12.34/order` (or `₹529.03` cart GMV, or `51.02` vs `40.06` orders/store-night). Hyderabad (`22.59` vs `48.81` break-even) and Gurugram (`23.39` vs `51.28` break-even) would require >2× volume or `+₹54/order` fees (`src/metrics.py: get_city_night_economics`).
+3. **Free delivery destroys customer-level contribution margin (-₹12.73/user) with zero lasting lift:** Across `42,000` randomized users (SRM $p = 0.3389$), free delivery lifted orders/user by `+14.85%` ($p = 1.66 \times 10^{-10}$), but weekly lift decayed from `+36.57%` (W9) to `-0.03%` (W16) while Night Contribution Margin/Assigned User dropped from `-₹10.62` to `-₹23.36` ($p = 7.31 \times 10^{-54}$, `src/experiment.py: run_experiment_analysis`).
 
-### Key Risks
-- **Churn in Bengaluru/Mumbai:** Removing free delivery abruptly may cause a short-term dip in repeat rate (currently 85.72%); mitigate by introducing a ₹499+ free-delivery threshold instead of a flat fee.
-- **Competitor response:** If rivals subsidize 00:00–04:00 IST in Hyderabad/Gurugram, Zippto can re-enter later via dark-store consolidation (1–2 hubs per city instead of 4).
+### Key Risks & Assumptions
+- **Assumption:** Break-even fee/threshold estimates assume fee changes do not reduce volume beyond the demand elasticity observed in the control vs. free-delivery experiment.
+- **Churn after removing free delivery:** Abruptly removing free delivery may trigger short-term churn among repeat night users (`85.72%` repeat rate); mitigate with a `₹499+` (Bengaluru) / `₹529+` (Mumbai) free-delivery threshold.
+- **Competitor response:** If rivals subsidize 00:00–04:00 IST in Hyderabad/Gurugram, Zippto can re-enter via 1–2 consolidated dark-store hubs per city instead of 4.
+- **Fee elasticity uncertainty & novelty-affected experiment:** The 8-week experiment captured initial novelty rather than steady-state price elasticity.
+- **Fixed-cost allocation assumption:** `₹2,300/store/night` is charged for every night-enabled store across all 56 post-launch nights regardless of order volume.
 
 ---
 
@@ -34,17 +34,17 @@
 
 ---
 
-## M2. Unit Economics (Since Launch: Week 9–16, 56 Operating Nights)
+## M2. Unit Economics & City Break-Even (Since Launch: Week 9–16, 56 Operating Nights)
 
-- **Day Orders (144,383):** Net Revenue ₹136.70/order − Rider & Packaging ₹41.81/order = **+₹94.88/order**
-- **Night Orders (29,343; 0 pre-launch night orders):** Net Revenue ₹110.87/order − Rider & Packaging ₹65.00/order = **+₹45.87/order variable margin** − Night Store Fixed Cost (₹2,060,800 / 29,343 = ₹70.23/order) = **-₹24.36/order**
+- **Day Orders (144,383):** Gross GMV ₹83,063,651.18 → Net GMV ₹81,559,868.43 → Net Revenue ₹19,736,432.55 (₹136.69/order) − Rider ₹5,026,270.00 − Packaging ₹1,010,681.00 = **+₹94.88/order**.
+- **Night Orders (29,343; 0 pre-launch night orders):** Gross GMV ₹13,940,154.26 → Net GMV ₹13,561,155.98 → Net Revenue ₹3,253,201.95 (₹110.87/order) − Rider ₹1,701,894.00 − Packaging ₹205,401.00 = **+₹45.87/order variable margin** − Fixed Store Cost ₹2,060,800.00 (₹70.23/order) = **-₹24.36/order**.
 
-| City | Night Stores | Night Orders | Variable Margin / Order | Fixed Cost (56 Nights) | Net Contribution Margin | Night CM / Order (INR) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Hyderabad | 4 | 5,061 | +₹47.03 | ₹515,200 | -₹276,681.90 | **-₹54.67** |
-| Gurugram | 4 | 5,239 | +₹44.84 | ₹515,200 | -₹280,256.34 | **-₹53.49** |
-| Mumbai | 4 | 8,973 | +₹45.08 | ₹515,200 | -₹110,693.98 | **-₹12.34** |
-| Bengaluru | 4 | 10,070 | +₹46.47 | ₹515,200 | -₹47,260.83 | **-₹4.69** |
+| City | Night Orders | Var. Margin / Order | Fixed Cost / Order | Night CM / Order | Actual Orders / Store-Night | Break-Even Orders / Store-Night | Break-Even Extra Fee / Order | Break-Even Cart GMV |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Hyderabad | 5,061 | +₹47.12 | ₹101.80 | **-₹54.67** | 22.59 | 48.81 | +₹54.67 | ₹726.73 |
+| Gurugram | 5,239 | +₹44.85 | ₹98.34 | **-₹53.49** | 23.39 | 51.28 | +₹53.49 | ₹714.52 |
+| Mumbai | 8,973 | +₹45.08 | ₹57.42 | **-₹12.34** | 40.06 | 51.02 | +₹12.34 | ₹529.03 |
+| Bengaluru | 10,070 | +₹46.47 | ₹51.16 | **-₹4.69** | 44.96 | 49.49 | +₹4.69 | ₹498.65 |
 
 ---
 

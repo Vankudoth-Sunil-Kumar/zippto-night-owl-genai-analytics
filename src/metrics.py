@@ -5,9 +5,20 @@ import duckdb
 import pandas as pd
 
 NIGHT_STORE_COST_PER_NIGHT = 2300.0
+GROSS_MARGIN_RATE = 0.22
 WEEK_1_START = "2026-08-03"
 LAUNCH_DATE = "2026-09-28"
 OBSERVATION_END_DATE = "2026-11-22"
+
+CANONICAL_CITIES = {"Bengaluru", "Mumbai", "Gurugram", "Hyderabad"}
+
+
+def _validate_city(city: str | None) -> str | None:
+    if not city or city == "All":
+        return None
+    if city not in CANONICAL_CITIES:
+        raise ValueError(f"Invalid city '{city}'. Must be one of {sorted(CANONICAL_CITIES)}.")
+    return city
 
 
 def get_night_window_metadata(
@@ -40,10 +51,16 @@ def get_night_window_metadata(
     else:
         num_nights = (eff_end - eff_start).days + 1
 
-    city_filter = f"AND city = '{city}'" if city and city != "All" else ""
-    num_night_stores = con.execute(
-        f"SELECT COUNT(*) FROM stores WHERE night_enabled = TRUE {city_filter}"
-    ).fetchone()[0]
+    valid_city = _validate_city(city)
+    if valid_city:
+        num_night_stores = con.execute(
+            "SELECT COUNT(*) FROM stores WHERE night_enabled = TRUE AND city = ?", [valid_city]
+        ).fetchone()[0]
+    else:
+        num_night_stores = con.execute(
+            "SELECT COUNT(*) FROM stores WHERE night_enabled = TRUE"
+        ).fetchone()[0]
+
     total_night_store_cost = num_nights * num_night_stores * NIGHT_STORE_COST_PER_NIGHT
     return {
         "num_nights": num_nights,
@@ -65,7 +82,7 @@ def get_unit_economics_by_band(
     since_launch_only: bool = True,
     hour_band: str = "All",
 ) -> pd.DataFrame:
-    """Compute unit economics by hour band using the exact filtered operating-night calendar."""
+    """Compute step-by-step unit economics build-up by hour band."""
     meta = get_night_window_metadata(
         con,
         city=city,
@@ -83,14 +100,15 @@ def get_unit_economics_by_band(
             d.hour_band,
             COUNT(*) AS orders,
             ROUND(SUM(d.gmv), 2) AS gross_gmv,
+            ROUND(SUM(d.refunded_gmv), 2) AS refunded_gmv,
             ROUND(SUM(d.net_gmv), 2) AS net_gmv,
             ROUND(SUM(d.discount), 2) AS total_discount,
             ROUND(SUM(d.delivery_fee), 2) AS total_delivery_fee,
             ROUND(SUM(d.net_revenue), 2) AS net_revenue,
             ROUND(SUM(d.rider_cost), 2) AS rider_cost,
             ROUND(SUM(d.packaging_cost), 2) AS packaging_cost,
-            CASE WHEN d.hour_band = 'Night' THEN {fixed_night_cost} ELSE 0.0 END AS night_store_cost,
             ROUND(SUM(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS variable_margin,
+            CASE WHEN d.hour_band = 'Night' THEN {fixed_night_cost} ELSE 0.0 END AS night_store_cost,
             ROUND(
                 SUM(d.net_revenue - d.rider_cost - d.packaging_cost)
                 - CASE WHEN d.hour_band = 'Night' THEN {fixed_night_cost} ELSE 0.0 END,
@@ -98,6 +116,10 @@ def get_unit_economics_by_band(
             ) AS contribution_margin,
             ROUND(AVG(d.net_revenue), 2) AS net_rev_per_order,
             ROUND(AVG(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS var_cm_per_order,
+            ROUND(
+                CASE WHEN d.hour_band = 'Night' THEN {fixed_night_cost} / NULLIF(COUNT(*), 0) ELSE 0.0 END,
+                2
+            ) AS night_store_cost_per_order,
             ROUND(
                 (SUM(d.net_revenue - d.rider_cost - d.packaging_cost)
                  - CASE WHEN d.hour_band = 'Night' THEN {fixed_night_cost} ELSE 0.0 END) / NULLIF(COUNT(*), 0),
@@ -122,7 +144,7 @@ def get_city_night_economics(
     since_launch_only: bool = True,
     hour_band: str = "All",
 ) -> pd.DataFrame:
-    """Compute night unit economics by city, crossing all filtered operating nights with night-enabled stores."""
+    """Compute step-by-step night unit economics and break-even levers by city."""
     meta = get_night_window_metadata(
         con,
         city=city,
@@ -135,13 +157,18 @@ def get_city_night_economics(
     if meta["num_nights"] == 0:
         return pd.DataFrame(
             columns=[
-                "city", "night_stores", "night_orders", "net_gmv", "net_revenue",
-                "variable_cost", "variable_margin", "var_cm_per_order",
-                "night_store_cost", "contribution_margin", "cm_per_night_order", "breakeven_orders",
+                "city", "night_stores", "night_orders", "gross_gmv", "refunded_gmv", "net_gmv",
+                "total_discount", "total_delivery_fee", "net_revenue", "rider_cost", "packaging_cost",
+                "variable_margin", "var_cm_per_order", "night_store_cost", "night_store_cost_per_order",
+                "contribution_margin", "cm_per_night_order", "actual_orders_per_store_night",
+                "breakeven_orders", "breakeven_orders_per_store_night",
+                "breakeven_extra_fee_per_order", "breakeven_cart_gmv",
             ]
         )
 
-    city_filter = f"AND s.city = '{city}'" if city and city != "All" else ""
+    valid_city = _validate_city(city)
+    city_filter = f"AND s.city = '{valid_city}'" if valid_city else ""
+    num_nights = meta["num_nights"]
 
     return con.execute(
         f"""
@@ -165,11 +192,17 @@ def get_city_night_economics(
             SELECT
                 d.city,
                 COUNT(*) AS night_orders,
+                ROUND(SUM(d.gmv), 2) AS gross_gmv,
+                ROUND(SUM(d.refunded_gmv), 2) AS refunded_gmv,
                 ROUND(SUM(d.net_gmv), 2) AS net_gmv,
+                ROUND(SUM(d.discount), 2) AS total_discount,
+                ROUND(SUM(d.delivery_fee), 2) AS total_delivery_fee,
                 ROUND(SUM(d.net_revenue), 2) AS net_revenue,
-                ROUND(SUM(d.rider_cost + d.packaging_cost), 2) AS variable_cost,
+                ROUND(SUM(d.rider_cost), 2) AS rider_cost,
+                ROUND(SUM(d.packaging_cost), 2) AS packaging_cost,
                 ROUND(SUM(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS variable_margin,
-                ROUND(AVG(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS var_cm_per_order
+                ROUND(AVG(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS var_cm_per_order,
+                AVG(d.gmv) AS avg_gmv
             FROM delivered_orders d
             LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
             WHERE {where_sql} AND d.hour_band = 'Night'
@@ -179,15 +212,28 @@ def get_city_night_economics(
             cf.city,
             cf.night_stores,
             COALESCE(co.night_orders, 0) AS night_orders,
+            COALESCE(co.gross_gmv, 0.0) AS gross_gmv,
+            COALESCE(co.refunded_gmv, 0.0) AS refunded_gmv,
             COALESCE(co.net_gmv, 0.0) AS net_gmv,
+            COALESCE(co.total_discount, 0.0) AS total_discount,
+            COALESCE(co.total_delivery_fee, 0.0) AS total_delivery_fee,
             COALESCE(co.net_revenue, 0.0) AS net_revenue,
-            COALESCE(co.variable_cost, 0.0) AS variable_cost,
+            COALESCE(co.rider_cost, 0.0) AS rider_cost,
+            COALESCE(co.packaging_cost, 0.0) AS packaging_cost,
             COALESCE(co.variable_margin, 0.0) AS variable_margin,
             COALESCE(co.var_cm_per_order, 0.0) AS var_cm_per_order,
             ROUND(cf.night_store_cost, 2) AS night_store_cost,
+            ROUND(cf.night_store_cost / NULLIF(co.night_orders, 0), 2) AS night_store_cost_per_order,
             ROUND(COALESCE(co.variable_margin, 0.0) - cf.night_store_cost, 2) AS contribution_margin,
             ROUND((COALESCE(co.variable_margin, 0.0) - cf.night_store_cost) / NULLIF(co.night_orders, 0), 2) AS cm_per_night_order,
-            ROUND(cf.night_store_cost / NULLIF(co.var_cm_per_order, 0), 0) AS breakeven_orders
+            ROUND(COALESCE(co.night_orders, 0) * 1.0 / NULLIF(cf.night_stores * {num_nights}, 0), 2) AS actual_orders_per_store_night,
+            ROUND(cf.night_store_cost / NULLIF(co.var_cm_per_order, 0), 0) AS breakeven_orders,
+            ROUND((cf.night_store_cost / NULLIF(co.var_cm_per_order, 0)) / NULLIF(cf.night_stores * {num_nights}, 0), 2) AS breakeven_orders_per_store_night,
+            ROUND(GREATEST(0.0, -(COALESCE(co.variable_margin, 0.0) - cf.night_store_cost) / NULLIF(co.night_orders, 0)), 2) AS breakeven_extra_fee_per_order,
+            ROUND(
+                co.avg_gmv + GREATEST(0.0, -(COALESCE(co.variable_margin, 0.0) - cf.night_store_cost) / NULLIF(co.night_orders, 0)) / {GROSS_MARGIN_RATE},
+                2
+            ) AS breakeven_cart_gmv
         FROM city_fixed cf
         LEFT JOIN city_orders co ON cf.city = co.city
         ORDER BY cm_per_night_order ASC NULLS LAST;
@@ -238,7 +284,8 @@ def get_store_economics(
         hour_band=hour_band,
     )
     fixed_per_store = meta["num_nights"] * NIGHT_STORE_COST_PER_NIGHT
-    city_filter = f"AND s.city = '{city}'" if city and city != "All" else ""
+    valid_city = _validate_city(city)
+    city_filter = f"AND s.city = '{valid_city}'" if valid_city else ""
 
     return con.execute(
         f"""
