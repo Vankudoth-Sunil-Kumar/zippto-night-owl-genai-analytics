@@ -15,7 +15,6 @@ from src.database import get_connection
 from src.cleaning import get_data_quality_report
 from src.filters import build_filter_clauses
 from src.metrics import (
-    CANONICAL_CITIES,
     get_city_night_economics,
     get_hourly_economics,
     get_night_window_metadata,
@@ -142,7 +141,7 @@ def cached_overview_kpis(where_sql: str, city_key: tuple[str, ...], week_range: 
 
 @st.cache_data(ttl=600)
 def cached_baseline_kpis():
-    return cached_overview_kpis("d.since_launch = TRUE", tuple(sorted(CANONICAL_CITIES)), (9, 16), True, "All")
+    return cached_overview_kpis("d.since_launch = TRUE", ("Bengaluru", "Gurugram", "Hyderabad", "Mumbai"), (9, 16), True, "All")
 
 
 # Sidebar Navigation & Global Filters
@@ -169,7 +168,7 @@ if st.sidebar.button("↺ Reset Filters", use_container_width=True):
     st.session_state.clear()
     st.rerun()
 
-all_cities = sorted(CANONICAL_CITIES)
+all_cities = ["Bengaluru", "Gurugram", "Hyderabad", "Mumbai"]
 sel_cities = st.sidebar.multiselect("City", all_cities, default=all_cities, key="f_cities")
 sel_band = st.sidebar.selectbox("Hour Band (Night = 00:00–03:59 IST)", ["Both", "Night", "Day"], key="f_band")
 sel_exp = st.sidebar.selectbox("Experiment Group", ["Both", "free_delivery", "control"], key="f_exp")
