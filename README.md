@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-3B82F6?style=for-the-badge)](LICENSE)
 [![Tests](https://img.shields.io/badge/Pytest-20%2F20_Passed-10B981?style=for-the-badge&logo=pytest&logoColor=white)](#reproducibility-security--testing)
 
-[🚀 Live Dashboard](https://zippto-night-owl-avvd8tk3ybcnc88anrenh7.streamlit.app/) · [📄 CFO Report & 12 Questions](REPORT.md) · [🎤 20-Min Walkthrough Guide](docs/WALKTHROUGH_PREP.md) · [⚖️ Judge Q&A](docs/JUDGE_QA.md)
+[🚀 Live Dashboard](https://zippto-night-owl-avvd8tk3ybcnc88anrenh7.streamlit.app/) · [📄 CFO Report & 12 Questions](REPORT.md) · [⚖️ Judge Q&A](docs/JUDGE_QA.md)
 
 </div>
 
