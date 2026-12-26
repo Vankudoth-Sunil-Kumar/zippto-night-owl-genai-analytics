@@ -110,9 +110,10 @@ streamlit run app.py
 </details>
 
 ---
+## 📑 License 
+- **License:** Released under the [MIT License](LICENSE) (`Copyright (c) 2026 Vankudoth Sunil Kumar`). Third-party datasets and Python packages preserve their respective licenses.
 
-## ⚠️ Limitations & License
+## ⚠️ Limitations 
 
 - **Forecasting:** Uses OLS linear trend and Seasonal Naive over 8 post-launch weeks; does not isolate seasonal holidays or the decaying free-delivery experiment shock.
 - **Observational Halo:** Daytime order differences between night-active and day-only users are observational associations subject to selection bias, not causal proof.
-- **License:** Released under the [MIT License](LICENSE) (`Copyright (c) 2026 Vankudoth Sunil Kumar`). Third-party datasets and Python packages preserve their respective licenses.
