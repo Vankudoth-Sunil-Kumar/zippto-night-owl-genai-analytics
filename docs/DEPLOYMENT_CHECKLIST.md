@@ -11,4 +11,4 @@
 - [x] All 17 `pytest` checks passing (`pytest -v`).
 - [x] Database rebuild verified (`python scripts/rebuild_db.py`).
 - [x] All 12 business questions and 1-page CFO memo in `REPORT.md` match dashboard numbers.
-- [ ] Live Streamlit dashboard URL tested in incognito and added to `README.md`.
+- [x] Live Streamlit dashboard URL tested in incognito and added to `README.md`: https://zippto-night-owl-avvd8tk3ybcnc88anrenh7.streamlit.app/
