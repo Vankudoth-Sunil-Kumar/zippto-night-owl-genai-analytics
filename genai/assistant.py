@@ -2,12 +2,14 @@
 
 import json
 import os
+import re
 import duckdb
 import pandas as pd
 import requests
 
 from genai.prompts import SQL_GEN_PROMPT
 from genai.query_tools import run_safe_sql, simulate_rider_cost_impact
+from src.analytics import get_forecast_evaluation, get_night_demand_forecast
 from src.experiment import run_experiment_analysis
 from src.filters import build_filter_clauses
 from src.metrics import get_city_night_economics, get_hourly_economics, get_unit_economics_by_band
@@ -152,24 +154,60 @@ def _fallback_router(
             "chart_type": "none",
         }
 
-    if "rider" in q and ("10%" in q or "increase" in q):
-        df = simulate_rider_cost_impact(con, 10.0)
+    if "rider" in q:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*%", q)
+        mag = float(m.group(1)) if m else 10.0
+        pct = -mag if any(w in q for w in ["decrease", "reduce", "drop", "lower", "cut"]) else mag
+        df = simulate_rider_cost_impact(con, pct)
         night = df[df["hour_band"] == "Night"].iloc[0]
         day = df[df["hour_band"] == "Day"].iloc[0]
+        direction = "decrease" if pct < 0 else "increase"
         return {
             "mode": "Deterministic Fallback Mode (No LLM API Key)",
             "is_live_llm": False,
+            "scope": scope_label,
             "answer": (
-                f"**Impact of +10% Rider Cost:**\n"
-                f"- **Night Orders ({int(night['orders']):,}):** Extra rider cost of **+₹{night['extra_rider_cost_per_order']:.2f}/order**, "
-                f"cutting Night variable margin from **₹{night['current_var_cm_per_order']:.2f}** to **₹{night['simulated_var_cm_per_order']:.2f}/order**.\n"
-                f"- **Day Orders ({int(day['orders']):,}):** Extra rider cost of **+₹{day['extra_rider_cost_per_order']:.2f}/order**, "
-                f"reducing Day variable margin from **₹{day['current_var_cm_per_order']:.2f}** to **₹{day['simulated_var_cm_per_order']:.2f}/order**.\n\n"
-                f"**Recommendation:** Do not absorb higher night rider costs without raising night delivery fees or minimum basket size.\n\n{methodology}"
+                f"**Impact of {pct:+.1f}% Rider Cost ({direction}):**\n"
+                f"- **Night Orders ({int(night['orders']):,}):** Rider cost changes by **₹{night['extra_rider_cost_per_order']:+.2f}/order**, "
+                f"moving Night variable margin from **₹{night['current_var_cm_per_order']:.2f}** to **₹{night['simulated_var_cm_per_order']:.2f}/order**.\n"
+                f"- **Day Orders ({int(day['orders']):,}):** Rider cost changes by **₹{day['extra_rider_cost_per_order']:+.2f}/order**, "
+                f"moving Day variable margin from **₹{day['current_var_cm_per_order']:.2f}** to **₹{day['simulated_var_cm_per_order']:.2f}/order**.\n\n"
+                f"**Recommendation:** {'Even with lower rider costs, fixed night-store overhead must be addressed via higher density or fees.' if pct < 0 else 'Do not absorb higher night rider costs without raising night delivery fees or minimum basket size.'}\n\n{methodology}"
             ),
-            "sql": "SELECT hour_band, COUNT(*) AS orders, ROUND(AVG(net_revenue - rider_cost - packaging_cost), 2) AS current_var_cm, ROUND(AVG(net_revenue - rider_cost*1.1 - packaging_cost), 2) AS sim_var_cm FROM delivered_orders WHERE since_launch = TRUE GROUP BY hour_band;",
+            "sql": f"SELECT hour_band, COUNT(*) AS orders, ROUND(AVG(net_revenue - rider_cost - packaging_cost), 2) AS current_var_cm, ROUND(AVG(net_revenue - rider_cost*{1.0 + pct/100.0:.4f} - packaging_cost), 2) AS sim_var_cm FROM delivered_orders WHERE since_launch = TRUE GROUP BY hour_band;",
             "data": df,
             "chart_type": "bar",
+        }
+
+    if "forecast" in q or "demand" in q or "four-week" in q or "4-week" in q:
+        fc = get_night_demand_forecast(con, city=city, experiment_group=exp_grp)
+        ev = get_forecast_evaluation(con, city=city, experiment_group=exp_grp)
+        fut = fc[fc["type"] == "Forecast"]
+        if fut.empty:
+            return {
+                "mode": "Deterministic Fallback Mode (No LLM API Key)",
+                "is_live_llm": False,
+                "scope": scope_label,
+                "answer": f"Insufficient post-launch night data to generate a 4-week forecast.\n\n{methodology}",
+                "sql": "",
+                "data": fc,
+                "chart_type": "none",
+            }
+        w17, w20 = fut.iloc[0], fut.iloc[-1]
+        ols_mae = ev.loc[ev["Model"] == "OLS Linear Trend", "MAE"].values[0] if not ev.empty else "N/A"
+        return {
+            "mode": "Deterministic Fallback Mode (No LLM API Key)",
+            "is_live_llm": False,
+            "scope": scope_label,
+            "answer": (
+                f"**4-Week Night Demand Forecast (Weeks 17–20):**\n"
+                f"- **Week 17:** **{int(w17['orders']):,}** orders (95% PI: `[{int(w17['pi_low']):,}, {int(w17['pi_high']):,}]`)\n"
+                f"- **Week 20:** **{int(w20['orders']):,}** orders (95% PI: `[{int(w20['pi_low']):,}, {int(w20['pi_high']):,}]`)\n"
+                f"- **Validation (Weeks 15–16 holdout):** OLS Linear Trend MAE = **{ols_mae}** orders/week.\n\n{methodology}"
+            ),
+            "sql": "SELECT week_num, COUNT(*) AS orders FROM delivered_orders WHERE since_launch = TRUE AND hour_band = 'Night' GROUP BY week_num ORDER BY week_num;",
+            "data": fc,
+            "chart_type": "line",
         }
 
     if "free delivery" in q or "experiment" in q or "profitable" in q:
