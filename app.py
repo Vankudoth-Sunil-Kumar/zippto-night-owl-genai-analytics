@@ -157,7 +157,6 @@ page = st.sidebar.radio(
         "7. Customer Behaviour",
         "8. Demand Forecast",
         "9. Ask-the-Data AI",
-        "10. CFO Decision Center",
     ],
 )
 
@@ -625,23 +624,3 @@ elif page == "9. Ask-the-Data AI":
             if isinstance(df, pd.DataFrame) and not df.empty:
                 st.dataframe(df, use_container_width=True, hide_index=True)
             st.divider()
-
-# ==============================================================================
-# 10. CFO DECISION CENTER
-# ==============================================================================
-elif page == "10. CFO Decision Center":
-    st.title("CFO Decision Center: One-Page Memo, PDF Export & AI Judgment")
-    st.caption("All figures computed dynamically from DuckDB · Zero hardcoded KPIs")
-    render_filter_chips()
-
-    pdf_bytes = generate_cfo_memo_pdf(con)
-    st.download_button(
-        "Download 1-Page CFO Memo (PDF)",
-        data=pdf_bytes,
-        file_name="Zippto_Night_Owl_CFO_Memo.pdf",
-        mime="application/pdf",
-    )
-
-    report_path = ROOT / "REPORT.md"
-    if report_path.exists():
-        st.markdown(report_path.read_text(encoding="utf-8"))
