@@ -6,6 +6,7 @@ An end-to-end analytical platform and GenAI Business Analyst built on **DuckDB**
 
 - **GitHub Repository:** https://github.com/Vankudoth-Sunil-Kumar/zippto-night-owl-genai-analytics
 - **Live Dashboard:** https://zippto-night-owl-avvd8tk3ybcnc88anrenh7.streamlit.app/
+- **Full Report & CFO Memo:** https://github.com/Vankudoth-Sunil-Kumar/zippto-night-owl-genai-analytics/blob/main/REPORT.md
 
 ---
 
@@ -49,14 +50,15 @@ DuckDB Analytical Warehouse (zippto.duckdb)
 
 ---
 
-## Dashboard Pages & Demonstration Workflow
+## Dashboard Pages (7-Page SaaS UI) & Demonstration Workflow
 
-1. **Page 1 — Executive Overview:** Inspect global KPIs, city Net GMV, Night vs. Day split, the 12 Challenge Questions, and the Data Quality Audit table.
-2. **Page 2 — Profitability & Unit Economics:** Filter by city, week range, or date range to see fixed night-store costs (`₹2,300/store/night`), city break-even orders, hourly margin curve, and store-level P&L.
-3. **Page 3 — Customer Intelligence:** Compare Night-Active vs. Day-Only segments and order frequency buckets.
-4. **Page 4 — A/B Experiment Analysis:** Review customer-level Welch's t-tests (including zero-order users and Contribution Margin / Assigned User), 95% CIs, weekly novelty decay, and city-level impact.
-5. **Page 5 — Operations Analytics:** Analyze hourly load, on-time delivery %, and the 4-week night demand forecast.
-6. **Page 6 — GenAI Business Analyst:** Ask natural-language questions (e.g., *"Is free delivery actually profitable?"*, *"What happens if rider costs increase by 10%?"*) backed by AST-validated read-only DuckDB SQL.
+1. **Page 1 — Overview:** Headline KPIs (`Orders`, `Net GMV`, `AOV`, `Margin / Order`, `Repeat Rate`, `On-Time %`) with baseline deltas, City Drill-Down Panel (weekly trend, store P&L, hourly margin), the 12 Challenge Questions, and the Data Quality Audit table.
+2. **Page 2 — Unit Economics:** Full GMV → Net GMV → Net Revenue → Variable Margin → Fixed Store Cost → Contribution Margin waterfall, plus city break-even levers (orders/store-night, extra fee/order, cart GMV threshold).
+3. **Page 3 — Experiment:** Customer-level Welch's t-tests (including zero-order users and Contribution Margin / Assigned User), SRM + W1–W8 placebo balance check, weekly novelty decay with 95% CIs & regression slope, and dynamic rollout recommendation.
+4. **Page 4 — Customers:** Night-Active vs. Day-Only daytime order frequency with Welch's t-test and explicit selection-bias explanation.
+5. **Page 5 — Operations:** Hourly order load, on-time delivery %, and rider cost efficiency.
+6. **Page 6 — Night Demand Forecast:** Filter-aware 4-week post-launch night demand forecast (Weeks 17–20) with 95% prediction intervals.
+7. **Page 7 — Ask the Data:** Natural-language business Q&A backed by AST-validated read-only DuckDB SQL and labelled Live vs. Fallback modes.
 
 ---
 
