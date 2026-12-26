@@ -5,7 +5,7 @@
 An end-to-end analytical platform and GenAI Business Analyst built on **DuckDB**, **Python**, **SciPy**, **Plotly**, and **Streamlit** to evaluate whether Zippto's midnight-to-4 AM delivery service and free-delivery A/B experiment are making or losing money.
 
 - **GitHub Repository:** https://github.com/Vankudoth-Sunil-Kumar/zippto-night-owl-genai-analytics
-- **Live Dashboard:** Deployable directly on Streamlit Community Cloud (`app.py`) with zero external dependencies.
+- **Live Dashboard:** link will be here tomorrow.
 
 ---
 
