@@ -69,18 +69,78 @@ def get_twelve_questions(con: duckdb.DuckDBPyConnection) -> list[dict]:
     worst_city = city_night.iloc[0]
 
     return [
-        {"#": 1, "Question": "Delivered orders after cleaning (all 16 weeks)", "Answer": f"{q1:,}"},
-        {"#": 2, "Question": "Net GMV by city since launch (ranked)", "Answer": q2_str},
-        {"#": 3, "Question": "Share of orders since launch that are night orders", "Answer": f"{q3:.2f}%"},
-        {"#": 4, "Question": "Average order value (GMV) of night vs day orders", "Answer": f"Day: ₹{q4_df.loc['Day', 'aov']:.2f} | Night: ₹{q4_df.loc['Night', 'aov']:.2f}"},
-        {"#": 5, "Question": "On-time % for night vs day orders since launch", "Answer": f"Night: {q5_df.loc['Night', 'otp']:.2f}% | Day: {q5_df.loc['Day', 'otp']:.2f}%"},
-        {"#": 6, "Question": "Contribution margin per order since launch", "Answer": f"Day: +₹{ue_df.loc['Day', 'cm_per_order']:.2f} | Night: ₹{ue_df.loc['Night', 'cm_per_order']:.2f}"},
-        {"#": 7, "Question": "City with most negative CM per night order", "Answer": f"{worst_city['city']} (₹{worst_city['cm_per_night_order']:.2f})"},
-        {"#": 8, "Question": "Night repeat rate (2+ night orders since launch)", "Answer": f"{q8_df.loc[0, 'rate']:.2f}% ({int(q8_df.loc[0, 'rep_cust']):,} / {int(q8_df.loc[0, 'total_cust']):,})"},
-        {"#": 9, "Question": "Refund rate (refunded GMV % of GMV) since launch", "Answer": f"Day: {q9_df.loc['Day', 'rr']:.2f}% | Night: {q9_df.loc['Night', 'rr']:.2f}%"},
-        {"#": 10, "Question": "Duplicate order rows removed (non-test)", "Answer": f"{q10:,}"},
-        {"#": 11, "Question": "Raw rows with timestamps in UTC", "Answer": f"{q11:,}"},
-        {"#": 12, "Question": "Experiment: night orders/user & % lift", "Answer": f"Free Delivery: {fd_rate:.4f} | Control: {ctrl_rate:.4f} | Lift: +{lift:.2f}%"},
+        {
+            "#": 1,
+            "Question": "Delivered orders after cleaning (all 16 weeks)",
+            "Answer": f"{q1:,}",
+            "Query used": "SELECT COUNT(*) FROM delivered_orders;",
+        },
+        {
+            "#": 2,
+            "Question": "Net GMV by city since launch (ranked)",
+            "Answer": q2_str,
+            "Query used": "SELECT city, ROUND(SUM(net_gmv), 2) FROM delivered_orders WHERE since_launch = TRUE GROUP BY city ORDER BY 2 DESC;",
+        },
+        {
+            "#": 3,
+            "Question": "Share of orders since launch that are night orders",
+            "Answer": f"{q3:.2f}%",
+            "Query used": "SELECT ROUND(100.0 * SUM(CASE WHEN hour_band = 'Night' THEN 1 ELSE 0 END) / COUNT(*), 2) FROM delivered_orders WHERE since_launch = TRUE;",
+        },
+        {
+            "#": 4,
+            "Question": "Average order value (GMV) of night vs day orders",
+            "Answer": f"Day: ₹{q4_df.loc['Day', 'aov']:.2f} | Night: ₹{q4_df.loc['Night', 'aov']:.2f}",
+            "Query used": "SELECT hour_band, ROUND(AVG(gmv), 2) FROM delivered_orders WHERE since_launch = TRUE GROUP BY hour_band;",
+        },
+        {
+            "#": 5,
+            "Question": "On-time % for night vs day orders since launch",
+            "Answer": f"Night: {q5_df.loc['Night', 'otp']:.2f}% | Day: {q5_df.loc['Day', 'otp']:.2f}%",
+            "Query used": "SELECT hour_band, ROUND(100.0 * AVG(is_on_time), 2) FROM delivered_orders WHERE since_launch = TRUE GROUP BY hour_band;",
+        },
+        {
+            "#": 6,
+            "Question": "Contribution margin per order since launch",
+            "Answer": f"Day: +₹{ue_df.loc['Day', 'cm_per_order']:.2f} | Night: ₹{ue_df.loc['Night', 'cm_per_order']:.2f}",
+            "Query used": "SELECT hour_band, ROUND((SUM(net_revenue - rider_cost - packaging_cost) - CASE WHEN hour_band='Night' THEN 2060800.0 ELSE 0.0 END)/COUNT(*), 2) FROM delivered_orders WHERE since_launch=TRUE GROUP BY hour_band;",
+        },
+        {
+            "#": 7,
+            "Question": "City with most negative CM per night order",
+            "Answer": f"{worst_city['city']} (₹{worst_city['cm_per_night_order']:.2f})",
+            "Query used": "SELECT city, ROUND((SUM(net_revenue - rider_cost - packaging_cost) - 515200.0)/COUNT(*), 2) FROM delivered_orders WHERE since_launch=TRUE AND hour_band='Night' GROUP BY city ORDER BY 2 ASC LIMIT 1;",
+        },
+        {
+            "#": 8,
+            "Question": "Night repeat rate (2+ night orders since launch)",
+            "Answer": f"{q8_df.loc[0, 'rate']:.2f}% ({int(q8_df.loc[0, 'rep_cust']):,} / {int(q8_df.loc[0, 'total_cust']):,})",
+            "Query used": "WITH cn AS (SELECT customer_id, COUNT(*) AS n FROM delivered_orders WHERE since_launch=TRUE AND hour_band='Night' GROUP BY customer_id) SELECT ROUND(100.0*SUM(CASE WHEN n>=2 THEN 1 ELSE 0 END)/COUNT(*), 2) FROM cn;",
+        },
+        {
+            "#": 9,
+            "Question": "Refund rate (refunded GMV % of GMV) since launch",
+            "Answer": f"Day: {q9_df.loc['Day', 'rr']:.2f}% | Night: {q9_df.loc['Night', 'rr']:.2f}%",
+            "Query used": "SELECT hour_band, ROUND(100.0 * SUM(refunded_gmv) / SUM(gmv), 2) FROM delivered_orders WHERE since_launch = TRUE GROUP BY hour_band;",
+        },
+        {
+            "#": 10,
+            "Question": "Duplicate order rows removed (non-test)",
+            "Answer": f"{q10:,}",
+            "Query used": "SELECT COUNT(*) - COUNT(DISTINCT order_id) FROM raw_orders WHERE LOWER(is_test) != 'true';",
+        },
+        {
+            "#": 11,
+            "Question": "Raw rows with timestamps in UTC",
+            "Answer": f"{q11:,}",
+            "Query used": "SELECT COUNT(*) FROM raw_orders WHERE source_system = 'legacy_pos';",
+        },
+        {
+            "#": 12,
+            "Question": "Experiment: night orders/user & % lift",
+            "Answer": f"Free Delivery: {fd_rate:.4f} | Control: {ctrl_rate:.4f} | Lift: +{lift:.2f}%",
+            "Query used": "WITH uo AS (SELECT e.customer_id, e.experiment_group, COUNT(d.order_id) AS n FROM experiment_assignment e LEFT JOIN delivered_orders d ON e.customer_id=d.customer_id AND d.since_launch=TRUE AND d.hour_band='Night' GROUP BY 1,2) SELECT experiment_group, ROUND(AVG(n), 4) FROM uo GROUP BY 1;",
+        },
     ]
 
 

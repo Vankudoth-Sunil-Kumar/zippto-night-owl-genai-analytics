@@ -48,6 +48,10 @@ def test_delivered_orders_and_12_questions(db_con):
     qs = get_twelve_questions(db_con)
     assert len(qs) == 12
     assert qs[0]["Answer"] == "316,981"
+    for row in qs:
+        assert row["Query used"]
+        res = db_con.execute(row["Query used"]).fetchall()
+        assert len(res) > 0 and res[0][0] is not None
     dq = get_data_quality_report(db_con)
     assert len(dq) == 8
     assert list(dq.columns) == ["Issue", "Rows affected", "Fix", "Before", "After"]
