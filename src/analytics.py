@@ -170,6 +170,7 @@ def get_customer_intelligence(con: duckdb.DuckDBPyConnection, where_sql: str = "
             ROUND(AVG(total_orders), 2) AS avg_total_orders,
             ROUND(AVG(day_orders), 2) AS avg_day_orders,
             ROUND(AVG(night_orders), 2) AS avg_night_orders,
+            ROUND(100.0 * SUM(CASE WHEN day_orders >= 2 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 2) AS day_repeat_rate_pct,
             ROUND(AVG(total_spend), 2) AS avg_spend_inr
         FROM cust
         GROUP BY is_night_user;
@@ -215,7 +216,35 @@ def get_customer_intelligence(con: duckdb.DuckDBPyConnection, where_sql: str = "
     do_vec = cust_raw[cust_raw["is_night_user"] == 0]["day_orders"].values
     day_orders_test = _welch_row("Day Orders / User (Night-Active vs Day-Only)", na_vec, do_vec)
 
-    return {"segments": seg_df, "frequency": freq_df, "day_orders_test": day_orders_test}
+    cohort_df = con.execute(
+        f"""
+        WITH cust_first AS (
+            SELECT d.customer_id, MIN(d.week_num) AS cohort_week
+            FROM delivered_orders d
+            LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+            WHERE {where_sql}
+            GROUP BY d.customer_id
+        ),
+        activity AS (
+            SELECT cf.cohort_week, (d.week_num - cf.cohort_week) AS week_offset, COUNT(DISTINCT d.customer_id) AS active_users
+            FROM delivered_orders d
+            JOIN cust_first cf ON d.customer_id = cf.customer_id
+            LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+            WHERE {where_sql} AND (d.week_num - cf.cohort_week) BETWEEN 0 AND 4
+            GROUP BY 1, 2
+        ),
+        sizes AS (
+            SELECT cohort_week, active_users AS cohort_size FROM activity WHERE week_offset = 0
+        )
+        SELECT a.cohort_week, a.week_offset, a.active_users,
+               ROUND(100.0 * a.active_users / NULLIF(s.cohort_size, 0), 1) AS retention_pct
+        FROM activity a
+        JOIN sizes s ON a.cohort_week = s.cohort_week
+        ORDER BY a.cohort_week, a.week_offset;
+        """
+    ).df()
+
+    return {"segments": seg_df, "frequency": freq_df, "day_orders_test": day_orders_test, "cohorts": cohort_df}
 
 
 def get_night_demand_forecast(
@@ -279,3 +308,104 @@ def get_night_demand_forecast(
     hist["pi_low"] = hist["orders"]
     hist["pi_high"] = hist["orders"]
     return pd.concat([hist, pd.DataFrame(fut_rows)], ignore_index=True)
+
+
+def get_forecast_evaluation(
+    con: duckdb.DuckDBPyConnection,
+    city: str | list[str] = "All",
+    experiment_group: str = "All",
+) -> pd.DataFrame:
+    """Time-based validation (Train: Weeks 9-14, Test: Weeks 15-16) comparing Seasonal Naive vs OLS Linear Trend."""
+    fc_all = get_night_demand_forecast(con, city=city, experiment_group=experiment_group)
+    act = fc_all[fc_all["type"] == "Actual"].copy()
+    train = act[act["week_num"] <= 14]
+    test = act[act["week_num"] >= 15]
+    if len(train) < 3 or len(test) == 0:
+        return pd.DataFrame(columns=["Model", "Train Window", "Val Window", "MAE", "RMSE", "MAPE (%)"])
+
+    y_true = test["orders"].values.astype(float)
+
+    # Model 1: Naive Last-Week Persistence
+    naive_pred = np.full(len(y_true), float(train["orders"].iloc[-1]))
+
+    # Model 2: OLS Linear Trend
+    slope, intercept = np.polyfit(train["week_num"].values.astype(float), train["orders"].values.astype(float), 1)
+    ols_pred = np.maximum(0.0, slope * test["week_num"].values.astype(float) + intercept)
+
+    def _metrics(name: str, y_p: np.ndarray) -> dict:
+        mae = float(np.mean(np.abs(y_true - y_p)))
+        rmse = float(np.sqrt(np.mean((y_true - y_p) ** 2)))
+        nz = y_true > 0
+        mape = float(np.mean(np.abs((y_true[nz] - y_p[nz]) / y_true[nz])) * 100.0) if np.any(nz) else None
+        return {
+            "Model": name,
+            "Train Window": "Weeks 9–14",
+            "Val Window": "Weeks 15–16",
+            "MAE": round(mae, 1),
+            "RMSE": round(rmse, 1),
+            "MAPE (%)": round(mape, 2) if mape is not None else "N/A",
+        }
+
+    return pd.DataFrame([_metrics("Naive (Last-Week)", naive_pred), _metrics("OLS Linear Trend", ols_pred)])
+
+
+def get_daily_night_forecast(
+    con: duckdb.DuckDBPyConnection,
+    city: str | list[str] = "All",
+    experiment_group: str = "All",
+) -> pd.DataFrame:
+    """28-day daily night order forecast with 95% prediction intervals."""
+    clauses = ["d.since_launch = TRUE", "d.hour_band = 'Night'"]
+    cities = _normalize_cities(city)
+    if cities:
+        clauses.append(f"d.city IN ({', '.join(repr(c) for c in cities)})")
+    if experiment_group and experiment_group not in ("All", "Both"):
+        clauses.append(f"e.experiment_group = '{experiment_group}'")
+    hist = con.execute(
+        f"""
+        SELECT d.order_date, COUNT(*) AS orders
+        FROM delivered_orders d
+        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+        WHERE {' AND '.join(clauses)}
+        GROUP BY d.order_date ORDER BY d.order_date
+        """
+    ).df()
+    if len(hist) < 7:
+        return pd.DataFrame()
+    hist["day_idx"] = np.arange(len(hist), dtype=float)
+    x = hist["day_idx"].values
+    y = hist["orders"].values.astype(float)
+    n = len(x)
+    slope, intercept = np.polyfit(x, y, 1)
+    s_err = float(np.sqrt(np.sum((y - (slope * x + intercept)) ** 2) / (n - 2)))
+    t_crit = float(stats.t.ppf(0.975, n - 2))
+    x_mean, s_xx = float(np.mean(x)), float(np.sum((x - np.mean(x)) ** 2))
+    last_date = pd.to_datetime(hist["order_date"].iloc[-1])
+    fut = []
+    for i in range(1, 29):
+        xi = float(n - 1 + i)
+        pred = slope * xi + intercept
+        margin = t_crit * s_err * np.sqrt(1.0 + 1.0 / n + ((xi - x_mean) ** 2) / s_xx)
+        fut.append({
+            "order_date": (last_date + pd.Timedelta(days=i)).date(),
+            "orders": max(0, int(round(pred))),
+            "type": "Forecast",
+            "pi_low": max(0, int(round(pred - margin))),
+            "pi_high": max(0, int(round(pred + margin))),
+        })
+    hist_out = hist[["order_date", "orders"]].copy()
+    hist_out["type"] = "Actual"
+    hist_out["pi_low"] = hist_out["orders"]
+    hist_out["pi_high"] = hist_out["orders"]
+    return pd.concat([hist_out, pd.DataFrame(fut)], ignore_index=True)
+
+
+def get_city_night_forecasts(con: duckdb.DuckDBPyConnection, experiment_group: str = "All") -> pd.DataFrame:
+    """4-week forecast (Weeks 17-20) per canonical city."""
+    frames = []
+    for c in ["Bengaluru", "Mumbai", "Gurugram", "Hyderabad"]:
+        df_c = get_night_demand_forecast(con, city=[c], experiment_group=experiment_group)
+        if not df_c.empty:
+            df_c["city"] = c
+            frames.append(df_c)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()

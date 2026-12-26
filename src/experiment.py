@@ -183,8 +183,15 @@ def run_experiment_analysis(
     else:
         total_fixed = meta["total_night_store_cost"]
 
-    n_total_users = len(df_users)
-    fixed_per_user = (total_fixed / n_total_users) if n_total_users > 0 else 0.0
+    # Allocate fixed night-store cost across the FULL eligible randomized population (not narrowed by experiment_group filter)
+    if cities:
+        in_list = ", ".join(f"'{c}'" for c in cities)
+        n_eligible_users = con.execute(
+            f"SELECT COUNT(*) FROM experiment_assignment e JOIN customers c ON e.customer_id = c.customer_id WHERE c.city IN ({in_list})"
+        ).fetchone()[0]
+    else:
+        n_eligible_users = con.execute("SELECT COUNT(*) FROM experiment_assignment").fetchone()[0]
+    fixed_per_user = (total_fixed / n_eligible_users) if n_eligible_users > 0 else 0.0
     df_users["contribution_margin"] = df_users["var_margin"] - fixed_per_user
 
     fd = df_users[df_users["experiment_group"] == "free_delivery"]

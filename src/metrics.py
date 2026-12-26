@@ -316,3 +316,169 @@ def get_store_economics(
         ORDER BY contribution_margin ASC;
         """
     ).df()
+
+
+def get_weekday_economics(con: duckdb.DuckDBPyConnection, where_sql: str = "d.since_launch = TRUE") -> pd.DataFrame:
+    """Compute order volume and variable contribution margin by weekday and hour band."""
+    return con.execute(
+        f"""
+        SELECT
+            STRFTIME(d.created_at_ist, '%A') AS weekday,
+            EXTRACT(ISODOW FROM d.created_at_ist) AS iso_dow,
+            d.hour_band,
+            COUNT(*) AS orders,
+            ROUND(SUM(d.net_gmv), 2) AS net_gmv,
+            ROUND(SUM(d.net_revenue), 2) AS net_revenue,
+            ROUND(AVG(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS var_cm_per_order,
+            ROUND(100.0 * AVG(d.is_on_time), 2) AS on_time_pct
+        FROM delivered_orders d
+        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+        WHERE {where_sql}
+        GROUP BY 1, 2, 3
+        ORDER BY iso_dow, hour_band;
+        """
+    ).df()
+
+
+def get_city_hour_heatmap(con: duckdb.DuckDBPyConnection, where_sql: str = "d.since_launch = TRUE") -> pd.DataFrame:
+    """Compute City x Hour matrix of Variable Margin / Order and Order Volume."""
+    return con.execute(
+        f"""
+        SELECT
+            d.city,
+            d.order_hour,
+            COUNT(*) AS orders,
+            ROUND(AVG(d.net_revenue - d.rider_cost - d.packaging_cost), 2) AS var_cm_per_order
+        FROM delivered_orders d
+        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+        WHERE {where_sql}
+        GROUP BY d.city, d.order_hour
+        ORDER BY d.city, d.order_hour;
+        """
+    ).df()
+
+
+def get_rider_cost_sensitivity(
+    con: duckdb.DuckDBPyConnection,
+    where_sql: str = "d.since_launch = TRUE",
+    city: str | list[str] = "All",
+    week_range: tuple[int, int] = (9, 16),
+    since_launch_only: bool = True,
+    hour_band: str = "All",
+    pct_deltas: tuple[int, ...] = (-20, -15, -10, 0, 10, 15, 20),
+) -> pd.DataFrame:
+    """Compute Night profitability sensitivity across rider cost percentage changes."""
+    meta = get_night_window_metadata(
+        con, city=city, week_range=week_range, since_launch_only=since_launch_only, hour_band=hour_band
+    )
+    fixed_cost = meta["total_night_store_cost"]
+    base = con.execute(
+        f"""
+        SELECT COUNT(*) AS orders,
+               COALESCE(SUM(d.net_revenue), 0.0) AS net_rev,
+               COALESCE(SUM(d.rider_cost), 0.0) AS rider_cost,
+               COALESCE(SUM(d.packaging_cost), 0.0) AS pkg_cost
+        FROM delivered_orders d
+        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+        WHERE {where_sql} AND d.hour_band = 'Night'
+        """
+    ).fetchone()
+    orders, net_rev, rider_cost, pkg_cost = int(base[0]), float(base[1]), float(base[2]), float(base[3])
+    rows = []
+    for delta in pct_deltas:
+        adj_rider = rider_cost * (1.0 + delta / 100.0)
+        var_cm = net_rev - adj_rider - pkg_cost
+        net_cm = var_cm - fixed_cost
+        rows.append({
+            "Rider Cost Change (%)": f"{delta:+d}%",
+            "Night Orders": orders,
+            "Rider Cost (₹)": round(adj_rider, 2),
+            "Var. Margin / Order (₹)": round(var_cm / orders, 2) if orders > 0 else 0.0,
+            "Net CM / Order (₹)": round(net_cm / orders, 2) if orders > 0 else 0.0,
+            "Total Night CM (₹)": round(net_cm, 2),
+        })
+    return pd.DataFrame(rows)
+
+
+def get_store_cost_sensitivity(
+    con: duckdb.DuckDBPyConnection,
+    where_sql: str = "d.since_launch = TRUE",
+    city: str | list[str] = "All",
+    week_range: tuple[int, int] = (9, 16),
+    since_launch_only: bool = True,
+    hour_band: str = "All",
+    nightly_costs: tuple[float, ...] = (1000.0, 1500.0, 1800.0, 2300.0, 2800.0),
+) -> pd.DataFrame:
+    """Compute Night profitability sensitivity across night-store fixed cost levels."""
+    meta = get_night_window_metadata(
+        con, city=city, week_range=week_range, since_launch_only=since_launch_only, hour_band=hour_band
+    )
+    store_nights = meta["num_nights"] * meta["num_night_stores"]
+    base = con.execute(
+        f"""
+        SELECT COUNT(*) AS orders,
+               COALESCE(SUM(d.net_revenue - d.rider_cost - d.packaging_cost), 0.0) AS var_cm
+        FROM delivered_orders d
+        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+        WHERE {where_sql} AND d.hour_band = 'Night'
+        """
+    ).fetchone()
+    orders, var_cm = int(base[0]), float(base[1])
+    rows = []
+    for c_night in nightly_costs:
+        fixed = store_nights * c_night
+        net_cm = var_cm - fixed
+        rows.append({
+            "Store Cost / Night (₹)": c_night,
+            "Store-Nights": store_nights,
+            "Total Fixed Cost (₹)": round(fixed, 2),
+            "Total Night CM (₹)": round(net_cm, 2),
+            "Net CM / Order (₹)": round(net_cm / orders, 2) if orders > 0 else 0.0,
+        })
+    return pd.DataFrame(rows)
+
+
+def simulate_breakeven_scenario(
+    con: duckdb.DuckDBPyConnection,
+    where_sql: str = "d.since_launch = TRUE",
+    city: str | list[str] = "All",
+    week_range: tuple[int, int] = (9, 16),
+    since_launch_only: bool = True,
+    hour_band: str = "All",
+    rider_cost_pct: float = 0.0,
+    store_cost_per_night: float = NIGHT_STORE_COST_PER_NIGHT,
+    extra_fee_per_order: float = 0.0,
+    volume_change_pct: float = 0.0,
+) -> dict:
+    """Interactive CFO break-even simulator over the filtered Night orders."""
+    meta = get_night_window_metadata(
+        con, city=city, week_range=week_range, since_launch_only=since_launch_only, hour_band=hour_band
+    )
+    base = con.execute(
+        f"""
+        SELECT COUNT(*) AS orders,
+               COALESCE(SUM(d.net_revenue), 0.0) AS net_rev,
+               COALESCE(SUM(d.rider_cost), 0.0) AS rider_cost,
+               COALESCE(SUM(d.packaging_cost), 0.0) AS pkg_cost
+        FROM delivered_orders d
+        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+        WHERE {where_sql} AND d.hour_band = 'Night'
+        """
+    ).fetchone()
+    base_orders = int(base[0])
+    vol_factor = 1.0 + (volume_change_pct / 100.0)
+    sim_orders = max(0, int(round(base_orders * vol_factor)))
+    sim_net_rev = float(base[1]) * vol_factor + (sim_orders * extra_fee_per_order)
+    sim_rider = float(base[2]) * vol_factor * (1.0 + rider_cost_pct / 100.0)
+    sim_pkg = float(base[3]) * vol_factor
+    sim_var_cm = sim_net_rev - sim_rider - sim_pkg
+    sim_fixed = meta["num_nights"] * meta["num_night_stores"] * float(store_cost_per_night)
+    sim_net_cm = sim_var_cm - sim_fixed
+    return {
+        "sim_orders": sim_orders,
+        "sim_net_rev": round(sim_net_rev, 2),
+        "sim_var_cm": round(sim_var_cm, 2),
+        "sim_fixed_cost": round(sim_fixed, 2),
+        "sim_net_cm": round(sim_net_cm, 2),
+        "sim_cm_per_order": round(sim_net_cm / sim_orders, 2) if sim_orders > 0 else 0.0,
+    }
