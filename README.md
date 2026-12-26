@@ -16,6 +16,20 @@
 </div>
 
 ---
+## 🏗️ System Architecture
+
+```mermaid
+flowchart LR
+    A["Raw CSV & JSON<br/>(340,249 rows)"] --> B["Python Cleaning ETL<br/>src/cleaning.py"]
+    B --> C[("DuckDB Warehouse<br/>zippto.duckdb<br/>316,981 Delivered Orders")]
+    C --> D["Unit Economics & Break-Even<br/>src/metrics.py"]
+    C --> E["12 Questions, Cohorts & Forecast<br/>src/analytics.py"]
+    C --> F["Customer-Level A/B Engine<br/>src/experiment.py"]
+    C --> G["AST-Validated GenAI SQL<br/>genai/query_tools.py"]
+    D & E & F & G --> H["10-Section Responsive SaaS UI<br/>app.py + PDF Export"]
+```
+
+---
 
 ## 📌 Executive Summary
 
@@ -50,21 +64,6 @@ Zippto launched **Night Owl** (`00:00–03:59 IST` delivery) across 4 cities (16
 - **Randomization & Placebo Validated:** `21,098` (`free_delivery`) vs `20,902` (`control`) — SRM $p = 0.3389$; Pre-period W1–W8 placebo orders/user: `3.4076` vs `3.4141` (`-0.19%`, $p = 0.8257$).
 - **Novelty Decay:** Overall night orders/user rose **+14.85%** ($p = 1.66 \times 10^{-10}$), but weekly lift decayed at **-4.26%/week** ($R^2 = 0.8145$, $p = 0.00215$), dropping from **+36.57% (W9)** to **-0.03% (W16, $p = 0.994$)**.
 - **Margin Destruction:** **Night Contribution Margin / Assigned User** worsened by **-₹12.73/user** (`-₹23.36` vs `-₹10.62`, 95% CI `[-14.35, -11.12]`, $p = 7.31 \times 10^{-54}$).
-
----
-
-## 🏗️ System Architecture
-
-```mermaid
-flowchart LR
-    A["Raw CSV & JSON<br/>(340,249 rows)"] --> B["Python Cleaning ETL<br/>src/cleaning.py"]
-    B --> C[("DuckDB Warehouse<br/>zippto.duckdb<br/>316,981 Delivered Orders")]
-    C --> D["Unit Economics & Break-Even<br/>src/metrics.py"]
-    C --> E["12 Questions, Cohorts & Forecast<br/>src/analytics.py"]
-    C --> F["Customer-Level A/B Engine<br/>src/experiment.py"]
-    C --> G["AST-Validated GenAI SQL<br/>genai/query_tools.py"]
-    D & E & F & G --> H["10-Section Responsive SaaS UI<br/>app.py + PDF Export"]
-```
 
 ---
 
