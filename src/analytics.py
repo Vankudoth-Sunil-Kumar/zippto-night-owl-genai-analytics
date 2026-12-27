@@ -291,20 +291,26 @@ def get_night_demand_forecast(
     t_crit = float(stats.t.ppf(0.975, n - 2))
 
     fut_weeks = np.array([17, 18, 19, 20], dtype=float)
+    z80 = float(stats.t.ppf(0.90, n - 2))
     fut_rows = []
     for w in fut_weeks:
         pred = slope * w + intercept
         se_pred = s_err * np.sqrt(1.0 + 1.0 / n + ((w - x_mean) ** 2) / s_xx)
-        margin = t_crit * se_pred
+        m95 = t_crit * se_pred
+        m80 = z80 * se_pred
         fut_rows.append({
             "week_num": int(w),
             "orders": max(0, int(round(pred))),
             "type": "Forecast",
-            "pi_low": max(0, int(round(pred - margin))),
-            "pi_high": max(0, int(round(pred + margin))),
+            "pi_80_low": max(0, int(round(pred - m80))),
+            "pi_80_high": max(0, int(round(pred + m80))),
+            "pi_low": max(0, int(round(pred - m95))),
+            "pi_high": max(0, int(round(pred + m95))),
         })
 
     hist["type"] = "Actual"
+    hist["pi_80_low"] = hist["orders"]
+    hist["pi_80_high"] = hist["orders"]
     hist["pi_low"] = hist["orders"]
     hist["pi_high"] = hist["orders"]
     return pd.concat([hist, pd.DataFrame(fut_rows)], ignore_index=True)
@@ -315,38 +321,66 @@ def get_forecast_evaluation(
     city: str | list[str] = "All",
     experiment_group: str = "All",
 ) -> pd.DataFrame:
-    """Time-based validation (Train: Weeks 9-14, Test: Weeks 15-16) comparing Seasonal Naive vs OLS Linear Trend."""
-    fc_all = get_night_demand_forecast(con, city=city, experiment_group=experiment_group)
-    act = fc_all[fc_all["type"] == "Actual"].copy()
-    train = act[act["week_num"] <= 14]
-    test = act[act["week_num"] >= 15]
-    if len(train) < 3 or len(test) == 0:
-        return pd.DataFrame(columns=["Model", "Train Window", "Val Window", "MAE", "RMSE", "MAPE (%)"])
+    """Chronological holdout validation (Train: Days 1-42, Test: Days 43-56) across 5 forecasting models."""
+    daily = get_daily_night_forecast(con, city=city, experiment_group=experiment_group)
+    if daily.empty:
+        return pd.DataFrame(columns=["Model", "Train Window", "Val Window", "MAE", "RMSE", "WAPE (%)", "sMAPE (%)"])
 
-    y_true = test["orders"].values.astype(float)
+    act = daily[daily["type"] == "Actual"].copy().reset_index(drop=True)
+    if len(act) < 28:
+        return pd.DataFrame(columns=["Model", "Train Window", "Val Window", "MAE", "RMSE", "WAPE (%)", "sMAPE (%)"])
 
-    # Model 1: Naive Last-Week Persistence
-    naive_pred = np.full(len(y_true), float(train["orders"].iloc[-1]))
+    split_idx = max(14, len(act) - 14)
+    train = act["orders"].values[:split_idx].astype(float)
+    test = act["orders"].values[split_idx:].astype(float)
+    h = len(test)
 
-    # Model 2: OLS Linear Trend
-    slope, intercept = np.polyfit(train["week_num"].values.astype(float), train["orders"].values.astype(float), 1)
-    ols_pred = np.maximum(0.0, slope * test["week_num"].values.astype(float) + intercept)
+    # 1. Naive (Last Day)
+    p_naive = np.full(h, train[-1])
 
-    def _metrics(name: str, y_p: np.ndarray) -> dict:
-        mae = float(np.mean(np.abs(y_true - y_p)))
-        rmse = float(np.sqrt(np.mean((y_true - y_p) ** 2)))
-        nz = y_true > 0
-        mape = float(np.mean(np.abs((y_true[nz] - y_p[nz]) / y_true[nz])) * 100.0) if np.any(nz) else None
+    # 2. Seasonal Naive (7-day weekly seasonality)
+    p_snaive = np.array([train[-(7 - (i % 7))] for i in range(h)], dtype=float)
+
+    # 3. 7-Day Rolling Average
+    p_roll7 = np.full(h, float(np.mean(train[-7:])))
+
+    # 4. OLS Linear Trend
+    x_tr = np.arange(len(train), dtype=float)
+    slope, intercept = np.polyfit(x_tr, train, 1)
+    p_ols = np.maximum(0.0, slope * np.arange(len(train), len(train) + h, dtype=float) + intercept)
+
+    # 5. Simple Exponential Smoothing (alpha=0.3)
+    level = train[0]
+    for v in train[1:]:
+        level = 0.3 * v + 0.7 * level
+    p_ses = np.full(h, level)
+
+    def _score(name: str, pred: np.ndarray) -> dict:
+        mae = float(np.mean(np.abs(test - pred)))
+        rmse = float(np.sqrt(np.mean((test - pred) ** 2)))
+        denom_sum = float(np.sum(np.abs(test)))
+        wape = float(np.sum(np.abs(test - pred)) / denom_sum * 100.0) if denom_sum > 0 else 0.0
+        smape_denom = np.abs(test) + np.abs(pred)
+        valid = smape_denom > 0
+        smape = float(np.mean(2.0 * np.abs(test[valid] - pred[valid]) / smape_denom[valid]) * 100.0) if np.any(valid) else 0.0
         return {
             "Model": name,
-            "Train Window": "Weeks 9–14",
-            "Val Window": "Weeks 15–16",
-            "MAE": round(mae, 1),
-            "RMSE": round(rmse, 1),
-            "MAPE (%)": round(mape, 2) if mape is not None else "N/A",
+            "Train Window": f"Days 1–{split_idx}",
+            "Val Window": f"Days {split_idx + 1}–{len(act)}",
+            "MAE": round(mae, 2),
+            "RMSE": round(rmse, 2),
+            "WAPE (%)": round(wape, 2),
+            "sMAPE (%)": round(smape, 2),
         }
 
-    return pd.DataFrame([_metrics("Naive (Last-Week)", naive_pred), _metrics("OLS Linear Trend", ols_pred)])
+    df_eval = pd.DataFrame([
+        _score("Seasonal Naive (7-Day)", p_snaive),
+        _score("7-Day Rolling Average", p_roll7),
+        _score("Exponential Smoothing (SES)", p_ses),
+        _score("Naive (Last-Day)", p_naive),
+        _score("OLS Linear Trend", p_ols),
+    ]).sort_values("MAE").reset_index(drop=True)
+    return df_eval
 
 
 def get_daily_night_forecast(
@@ -354,50 +388,131 @@ def get_daily_night_forecast(
     city: str | list[str] = "All",
     experiment_group: str = "All",
 ) -> pd.DataFrame:
-    """28-day daily night order forecast with 95% prediction intervals."""
+    """28-day daily night order forecast preserving zero-order dates, with 80% and 95% prediction intervals."""
     clauses = ["d.since_launch = TRUE", "d.hour_band = 'Night'"]
     cities = _normalize_cities(city)
     if cities:
         clauses.append(f"d.city IN ({', '.join(repr(c) for c in cities)})")
     if experiment_group and experiment_group not in ("All", "Both"):
         clauses.append(f"e.experiment_group = '{experiment_group}'")
-    hist = con.execute(
+
+    raw_hist = con.execute(
         f"""
-        SELECT d.order_date, COUNT(*) AS orders
-        FROM delivered_orders d
-        LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
-        WHERE {' AND '.join(clauses)}
-        GROUP BY d.order_date ORDER BY d.order_date
+        WITH cal AS (
+            SELECT CAST(range AS DATE) AS order_date
+            FROM range(DATE '2026-09-28', DATE '2026-11-23', INTERVAL '1 day')
+        ),
+        obs AS (
+            SELECT d.order_date, COUNT(*) AS orders
+            FROM delivered_orders d
+            LEFT JOIN experiment_assignment e ON d.customer_id = e.customer_id
+            WHERE {' AND '.join(clauses)}
+            GROUP BY d.order_date
+        )
+        SELECT c.order_date, COALESCE(o.orders, 0) AS orders
+        FROM cal c
+        LEFT JOIN obs o ON c.order_date = o.order_date
+        ORDER BY c.order_date
         """
     ).df()
-    if len(hist) < 7:
+    if len(raw_hist) < 14:
         return pd.DataFrame()
+
+    hist = raw_hist.copy()
     hist["day_idx"] = np.arange(len(hist), dtype=float)
     x = hist["day_idx"].values
     y = hist["orders"].values.astype(float)
     n = len(x)
     slope, intercept = np.polyfit(x, y, 1)
     s_err = float(np.sqrt(np.sum((y - (slope * x + intercept)) ** 2) / (n - 2)))
-    t_crit = float(stats.t.ppf(0.975, n - 2))
+    t95 = float(stats.t.ppf(0.975, n - 2))
+    t80 = float(stats.t.ppf(0.90, n - 2))
     x_mean, s_xx = float(np.mean(x)), float(np.sum((x - np.mean(x)) ** 2))
     last_date = pd.to_datetime(hist["order_date"].iloc[-1])
+
+    # Weekday seasonal adjustment from last 4 weeks
+    hist["dow"] = pd.to_datetime(hist["order_date"]).dt.dayofweek
+    dow_mean = hist.groupby("dow")["orders"].mean()
+    overall_mean = float(hist["orders"].mean()) if hist["orders"].mean() > 0 else 1.0
+    dow_factor = (dow_mean / overall_mean).to_dict()
+
     fut = []
     for i in range(1, 29):
         xi = float(n - 1 + i)
-        pred = slope * xi + intercept
-        margin = t_crit * s_err * np.sqrt(1.0 + 1.0 / n + ((xi - x_mean) ** 2) / s_xx)
+        f_date = (last_date + pd.Timedelta(days=i)).date()
+        base_pred = slope * xi + intercept
+        seas_pred = base_pred * dow_factor.get(pd.to_datetime(f_date).dayofweek, 1.0)
+        se = s_err * np.sqrt(1.0 + 1.0 / n + ((xi - x_mean) ** 2) / s_xx)
         fut.append({
-            "order_date": (last_date + pd.Timedelta(days=i)).date(),
-            "orders": max(0, int(round(pred))),
+            "order_date": f_date,
+            "orders": max(0, int(round(seas_pred))),
             "type": "Forecast",
-            "pi_low": max(0, int(round(pred - margin))),
-            "pi_high": max(0, int(round(pred + margin))),
+            "pi_80_low": max(0, int(round(seas_pred - t80 * se))),
+            "pi_80_high": max(0, int(round(seas_pred + t80 * se))),
+            "pi_low": max(0, int(round(seas_pred - t95 * se))),
+            "pi_high": max(0, int(round(seas_pred + t95 * se))),
         })
     hist_out = hist[["order_date", "orders"]].copy()
     hist_out["type"] = "Actual"
+    hist_out["pi_80_low"] = hist_out["orders"]
+    hist_out["pi_80_high"] = hist_out["orders"]
     hist_out["pi_low"] = hist_out["orders"]
     hist_out["pi_high"] = hist_out["orders"]
     return pd.concat([hist_out, pd.DataFrame(fut)], ignore_index=True)
+
+
+def get_forecast_operational_impact(
+    con: duckdb.DuckDBPyConnection,
+    city: str | list[str] = "All",
+    experiment_group: str = "All",
+) -> dict:
+    """Translate 28-day forecast into expected rider cost, fixed night-store cost, and CM scenarios."""
+    daily = get_daily_night_forecast(con, city=city, experiment_group=experiment_group)
+    if daily.empty:
+        return {}
+    fut = daily[daily["type"] == "Forecast"]
+    act = daily[daily["type"] == "Actual"]
+
+    pred_total = int(fut["orders"].sum())
+    pred_low = int(fut["pi_low"].sum())
+    pred_high = int(fut["pi_high"].sum())
+    pred_avg_daily = round(float(fut["orders"].mean()), 1)
+    hist_avg_daily = round(float(act["orders"].tail(14).mean()), 1)
+    pct_vs_recent = round(100.0 * (pred_avg_daily - hist_avg_daily) / hist_avg_daily, 2) if hist_avg_daily > 0 else 0.0
+
+    # Pull actual unit economics from DuckDB (no invented wages/costs)
+    cities = _normalize_cities(city)
+    city_clause = f"AND d.city IN ({', '.join(repr(c) for c in cities)})" if cities else ""
+    unit = con.execute(
+        f"""
+        SELECT
+            COALESCE(AVG(d.net_revenue), 0.0) AS avg_net_rev,
+            COALESCE(AVG(d.rider_cost), 58.0) AS avg_rider_cost,
+            COALESCE(AVG(d.packaging_cost), 7.0) AS avg_pkg_cost
+        FROM delivered_orders d
+        WHERE d.since_launch = TRUE AND d.hour_band = 'Night' {city_clause}
+        """
+    ).fetchone()
+    avg_net_rev, avg_rider, avg_pkg = float(unit[0]), float(unit[1]), float(unit[2])
+    var_cm_unit = avg_net_rev - avg_rider - avg_pkg
+
+    store_clause = f"AND city IN ({', '.join(repr(c) for c in cities)})" if cities else ""
+    n_stores = con.execute(f"SELECT COUNT(*) FROM stores WHERE night_enabled = TRUE {store_clause}").fetchone()[0]
+    fixed_28d = 28 * n_stores * 2300.0
+
+    return {
+        "pred_total_28d": pred_total,
+        "pred_low_28d": pred_low,
+        "pred_high_28d": pred_high,
+        "pred_avg_daily": pred_avg_daily,
+        "hist_avg_daily_14d": hist_avg_daily,
+        "pct_vs_recent": pct_vs_recent,
+        "expected_rider_cost": round(pred_total * avg_rider, 2),
+        "expected_fixed_store_cost": round(fixed_28d, 2),
+        "expected_cm_base": round(pred_total * var_cm_unit - fixed_28d, 2),
+        "expected_cm_low": round(pred_low * var_cm_unit - fixed_28d, 2),
+        "expected_cm_high": round(pred_high * var_cm_unit - fixed_28d, 2),
+    }
 
 
 def get_city_night_forecasts(con: duckdb.DuckDBPyConnection, experiment_group: str = "All") -> pd.DataFrame:

@@ -28,6 +28,7 @@ from src.analytics import (
     get_customer_intelligence,
     get_night_demand_forecast,
     get_forecast_evaluation,
+    get_forecast_operational_impact,
     get_daily_night_forecast,
     get_city_night_forecasts,
 )
@@ -203,9 +204,12 @@ def test_experiment_fixed_cost_invariant_to_group_filter(db_con):
 
 def test_bonus_forecast_cohorts_genai_and_pdf(db_con):
     ev = get_forecast_evaluation(db_con)
-    assert len(ev) == 2 and "MAE" in ev.columns and "RMSE" in ev.columns
+    assert len(ev) == 5 and {"MAE", "RMSE", "WAPE (%)", "sMAPE (%)"}.issubset(ev.columns)
     daily = get_daily_night_forecast(db_con)
-    assert not daily.empty
+    assert len(daily[daily["type"] == "Forecast"]) == 28
+    assert {"pi_80_low", "pi_80_high", "pi_low", "pi_high"}.issubset(daily.columns)
+    ops = get_forecast_operational_impact(db_con)
+    assert ops["pred_total_28d"] > 0 and ops["expected_fixed_store_cost"] == 28 * 16 * 2300.0
     city_fc = get_city_night_forecasts(db_con)
     assert set(city_fc["city"].unique()) == {"Bengaluru", "Mumbai", "Gurugram", "Hyderabad"}
 
@@ -214,8 +218,8 @@ def test_bonus_forecast_cohorts_genai_and_pdf(db_con):
 
     r_dec = ask_business_analyst(db_con, "What happens if rider costs decrease by 15%?")
     assert "-15.0%" in r_dec["answer"]
-    r_fc = ask_business_analyst(db_con, "What is the four-week demand forecast?")
-    assert "Week 17" in r_fc["answer"]
+    r_fc = ask_business_analyst(db_con, "What is the predicted night demand over the next four weeks?")
+    assert "Week" in r_fc["answer"] and "WAPE" in r_fc["answer"]
 
     pdf_bytes = generate_cfo_memo_pdf(db_con)
     assert pdf_bytes[:4] == b"%PDF"

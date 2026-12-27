@@ -9,7 +9,12 @@ import requests
 
 from genai.prompts import SQL_GEN_PROMPT
 from genai.query_tools import run_safe_sql, simulate_rider_cost_impact
-from src.analytics import get_forecast_evaluation, get_night_demand_forecast
+from src.analytics import (
+    get_city_night_forecasts,
+    get_forecast_evaluation,
+    get_forecast_operational_impact,
+    get_night_demand_forecast,
+)
 from src.experiment import run_experiment_analysis
 from src.filters import build_filter_clauses
 from src.metrics import get_city_night_economics, get_hourly_economics, get_unit_economics_by_band
@@ -179,9 +184,11 @@ def _fallback_router(
             "chart_type": "bar",
         }
 
-    if "forecast" in q or "demand" in q or "four-week" in q or "4-week" in q:
+    if "forecast" in q or "demand" in q or "four-week" in q or "4-week" in q or "predicted" in q or "expected" in q:
         fc = get_night_demand_forecast(con, city=city, experiment_group=exp_grp)
         ev = get_forecast_evaluation(con, city=city, experiment_group=exp_grp)
+        ops = get_forecast_operational_impact(con, city=city, experiment_group=exp_grp)
+        city_fc = get_city_night_forecasts(con, experiment_group=exp_grp)
         fut = fc[fc["type"] == "Forecast"]
         if fut.empty:
             return {
@@ -193,17 +200,24 @@ def _fallback_router(
                 "data": fc,
                 "chart_type": "none",
             }
-        w17, w20 = fut.iloc[0], fut.iloc[-1]
-        ols_mae = ev.loc[ev["Model"] == "OLS Linear Trend", "MAE"].values[0] if not ev.empty else "N/A"
+        best_model = ev.iloc[0]["Model"] if not ev.empty else "OLS Linear Trend"
+        best_mae = ev.iloc[0]["MAE"] if not ev.empty else "N/A"
+        best_wape = ev.iloc[0]["WAPE (%)"] if not ev.empty else "N/A"
+        peak_wk = fut.sort_values("orders", ascending=False).iloc[0]
+        top_city_fc = city_fc[city_fc["type"] == "Forecast"].groupby("city")["orders"].sum().sort_values(ascending=False)
+        top_c_name = top_city_fc.index[0] if not top_city_fc.empty else "Bengaluru"
+        top_c_orders = int(top_city_fc.iloc[0]) if not top_city_fc.empty else 0
+
         return {
             "mode": "Deterministic Fallback Mode (No LLM API Key)",
             "is_live_llm": False,
             "scope": scope_label,
             "answer": (
-                f"**4-Week Night Demand Forecast (Weeks 17–20):**\n"
-                f"- **Week 17:** **{int(w17['orders']):,}** orders (95% PI: `[{int(w17['pi_low']):,}, {int(w17['pi_high']):,}]`)\n"
-                f"- **Week 20:** **{int(w20['orders']):,}** orders (95% PI: `[{int(w20['pi_low']):,}, {int(w20['pi_high']):,}]`)\n"
-                f"- **Validation (Weeks 15–16 holdout):** OLS Linear Trend MAE = **{ols_mae}** orders/week.\n\n{methodology}"
+                f"**4-Week Night Demand Forecast (28 Days, Weeks 17–20):**\n"
+                f"- **Predicted 28-Day Total:** **{ops.get('pred_total_28d', 0):,}** night orders (95% PI: `[{ops.get('pred_low_28d', 0):,}, {ops.get('pred_high_28d', 0):,}]`), averaging **{ops.get('pred_avg_daily', 0)}/day** (**{ops.get('pct_vs_recent', 0):+.2f}%** vs. recent 14-day avg of {ops.get('hist_avg_daily_14d', 0)}/day).\n"
+                f"- **Highest-Demand Week:** **Week {int(peak_wk['week_num'])}** (**{int(peak_wk['orders']):,}** orders).\n"
+                f"- **Highest-Demand City:** **{top_c_name}** (**{top_c_orders:,}** predicted night orders over 4 weeks).\n"
+                f"- **Best Backtested Model (Days 43–56 holdout):** **{best_model}** (MAE = **{best_mae}**, WAPE = **{best_wape}%**).\n\n{methodology}"
             ),
             "sql": "SELECT week_num, COUNT(*) AS orders FROM delivered_orders WHERE since_launch = TRUE AND hour_band = 'Night' GROUP BY week_num ORDER BY week_num;",
             "data": fc,

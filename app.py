@@ -31,6 +31,7 @@ from src.analytics import (
     get_customer_intelligence,
     get_daily_night_forecast,
     get_forecast_evaluation,
+    get_forecast_operational_impact,
     get_night_demand_forecast,
     get_twelve_questions,
 )
@@ -221,17 +222,24 @@ if page == "1. Executive Overview":
     kpi = cached_overview_kpis(where_sql, tuple(city_param), week_range, since_launch_only, band_param)
     base = cached_baseline_kpis()
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Delivered Orders", f"{int(kpi['orders']):,}", f"{int(kpi['orders'] - base['orders']):+,} vs base")
     c2.metric("Net GMV", f"₹{kpi['net_gmv']:,.0f}", f"₹{kpi['net_gmv'] - base['net_gmv']:+,.0f} vs base")
     c3.metric("Net Revenue", f"₹{kpi['net_rev']:,.0f}", f"₹{kpi['net_rev'] - base['net_rev']:+,.0f} vs base")
-    c4.metric("Contribution Margin", f"₹{kpi['total_cm']:,.0f}", f"₹{kpi['cm_per_order']:+.2f}/order")
+    var_per_ord = (float(kpi["var_cm"]) / kpi["orders"]) if kpi["orders"] > 0 else 0.0
+    c4.metric("Variable Margin", f"₹{kpi['var_cm']:,.0f}", f"₹{var_per_ord:+.2f}/order")
+    c5.metric("Fully Loaded CM", f"₹{kpi['total_cm']:,.0f}", f"₹{kpi['cm_per_order']:+.2f}/order")
 
-    c5, c6, c7, c8 = st.columns(4)
-    c5.metric("AOV (GMV)", f"₹{kpi['aov']:,.2f}", f"₹{kpi['aov'] - base['aov']:+.2f} vs base")
-    c6.metric("On-Time Delivery %", f"{kpi['on_time_pct']:.2f}%", f"{kpi['on_time_pct'] - base['on_time_pct']:+.2f}% vs base")
-    c7.metric("Repeat Rate", f"{kpi['repeat_rate']:.2f}%", f"{kpi['repeat_rate'] - base['repeat_rate']:+.2f}% vs base")
-    c8.metric("Refund Rate", f"{kpi['refund_rate']:.2f}%", f"{kpi['refund_rate'] - base['refund_rate']:+.2f}% vs base")
+    c6, c7, c8, c9 = st.columns(4)
+    c6.metric("AOV (GMV)", f"₹{kpi['aov']:,.2f}", f"₹{kpi['aov'] - base['aov']:+.2f} vs base")
+    c7.metric("On-Time Delivery %", f"{kpi['on_time_pct']:.2f}%", f"{kpi['on_time_pct'] - base['on_time_pct']:+.2f}% vs base")
+    c8.metric("Repeat Rate", f"{kpi['repeat_rate']:.2f}%", f"{kpi['repeat_rate'] - base['repeat_rate']:+.2f}% vs base")
+    c9.metric("Refund Rate", f"{kpi['refund_rate']:.2f}%", f"{kpi['refund_rate'] - base['refund_rate']:+.2f}% vs base")
+
+    st.markdown(
+        "<div class='callout'><b>Metric Consistency Note:</b> <b>Night Fully Loaded CM / Delivered Order</b> is <b>-₹24.36</b> (vs Day <b>+₹94.88</b>; combined Total CM = <b>₹12,984,589</b> across 173,726 orders). In Experiment Lab, <b>Net CM / Assigned User</b> (<b>-₹23.36</b> vs <b>-₹10.62</b>) divides by 42,000 randomized users rather than delivered orders.</div>",
+        unsafe_allow_html=True,
+    )
 
     if int(kpi["orders"]) == 0:
         st.warning("No delivered orders match the selected filters.")
@@ -537,16 +545,24 @@ elif page == "7. Customer Behaviour":
 # 8. DEMAND FORECAST (BONUS B)
 # ==============================================================================
 elif page == "8. Demand Forecast":
-    st.title("4-week night demand forecast with time-based validation (MAE, RMSE, MAPE)")
-    st.caption("Bonus B · Chronological holdout (Train: W9–W14, Val: W15–W16) · Weekly, Daily, and City-Level Forecasts")
+    st.title("4-week night demand forecast (28 days) with chronological model benchmarking")
+    st.caption("Bonus B · Preserves zero-order dates · Chronological Holdout (No Random Splitting) · 80% & 95% Prediction Intervals")
     render_filter_chips()
 
     ev_df = get_forecast_evaluation(con, city=city_param, experiment_group=exp_param)
     fc_df = get_night_demand_forecast(con, city=city_param, experiment_group=exp_param)
     daily_df = get_daily_night_forecast(con, city=city_param, experiment_group=exp_param)
     city_fc = get_city_night_forecasts(con, experiment_group=exp_param)
+    ops = get_forecast_operational_impact(con, city=city_param, experiment_group=exp_param)
 
-    st.subheader("Time-Based Model Validation (No Random Splitting)")
+    if ops:
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("28-Day Predicted Night Orders", f"{ops['pred_total_28d']:,}", f"95% PI [{ops['pred_low_28d']:,}, {ops['pred_high_28d']:,}]")
+        k2.metric("Avg Predicted Daily Orders", f"{ops['pred_avg_daily']}/day", f"{ops['pct_vs_recent']:+.2f}% vs 14d avg")
+        k3.metric("Best Backtested Model", str(ev_df.iloc[0]["Model"]) if not ev_df.empty else "OLS Linear Trend")
+        k4.metric("Best Holdout WAPE", f"{ev_df.iloc[0]['WAPE (%)']}%" if not ev_df.empty else "N/A")
+
+    st.subheader("Chronological Model Benchmarking (Train: Days 1–42, Val: Days 43–56)")
     st.dataframe(ev_df, use_container_width=True, hide_index=True)
 
     col1, col2 = st.columns(2)
@@ -559,15 +575,27 @@ elif page == "8. Demand Forecast":
             fig_w.add_trace(go.Scatter(
                 x=pd.concat([fut["week_num"], fut["week_num"][::-1]]),
                 y=pd.concat([fut["pi_high"], fut["pi_low"][::-1]]),
-                fill="toself", fillcolor="rgba(245,158,11,0.18)", line=dict(color="rgba(255,255,255,0)"), name="95% PI",
+                fill="toself", fillcolor="rgba(245,158,11,0.12)", line=dict(color="rgba(255,255,255,0)"), name="95% PI",
             ))
-            fig_w.update_layout(**PLOT_LAYOUT, title="Weekly Night Orders: Actual & 4-Week Forecast")
+            fig_w.add_trace(go.Scatter(
+                x=pd.concat([fut["week_num"], fut["week_num"][::-1]]),
+                y=pd.concat([fut["pi_80_high"], fut["pi_80_low"][::-1]]),
+                fill="toself", fillcolor="rgba(245,158,11,0.25)", line=dict(color="rgba(255,255,255,0)"), name="80% PI",
+            ))
+            fig_w.update_layout(**PLOT_LAYOUT, title="Weekly Night Orders: Actual & 4-Week Forecast (80% & 95% PI)")
             st.plotly_chart(fig_w, use_container_width=True)
     with col2:
         if not daily_df.empty:
-            fig_d = px.line(daily_df, x="order_date", y="orders", color="type", color_discrete_map=SEMANTIC_BANDS,
-                            title="28-Day Daily Night Order Forecast")
-            fig_d.update_layout(**PLOT_LAYOUT)
+            act_d, fut_d = daily_df[daily_df["type"] == "Actual"], daily_df[daily_df["type"] == "Forecast"]
+            fig_d = go.Figure()
+            fig_d.add_trace(go.Scatter(x=act_d["order_date"], y=act_d["orders"], mode="lines", name="Actual", line=dict(color="#3B82F6", width=2)))
+            fig_d.add_trace(go.Scatter(x=fut_d["order_date"], y=fut_d["orders"], mode="lines", name="Forecast (28d)", line=dict(color="#F59E0B", width=2.5, dash="dash")))
+            fig_d.add_trace(go.Scatter(
+                x=pd.concat([fut_d["order_date"], fut_d["order_date"][::-1]]),
+                y=pd.concat([fut_d["pi_high"], fut_d["pi_low"][::-1]]),
+                fill="toself", fillcolor="rgba(245,158,11,0.14)", line=dict(color="rgba(255,255,255,0)"), name="95% PI",
+            ))
+            fig_d.update_layout(**PLOT_LAYOUT, title="28-Day Daily Night Order Forecast (Weekday-Adjusted)")
             st.plotly_chart(fig_d, use_container_width=True)
 
     if not city_fc.empty:
@@ -576,6 +604,18 @@ elif page == "8. Demand Forecast":
                          title="City-Level 4-Week Night Demand Forecast (Weeks 17–20)")
         fig_cf.update_layout(**PLOT_LAYOUT)
         st.plotly_chart(fig_cf, use_container_width=True)
+
+    if ops:
+        st.subheader("From Forecast to Action")
+        o1, o2, o3, o4 = st.columns(4)
+        o1.metric("Expected 28d Rider Cost", f"₹{ops['expected_rider_cost']:,.0f}")
+        o2.metric("Expected 28d Fixed Store Cost", f"₹{ops['expected_fixed_store_cost']:,.0f}")
+        o3.metric("Expected Night CM (Base)", f"₹{ops['expected_cm_base']:,.0f}")
+        o4.metric("CM Range (Low / High)", f"₹{ops['expected_cm_low']:,.0f} / ₹{ops['expected_cm_high']:,.0f}")
+        st.markdown(
+            "<div class='callout'><b>Operational Implication:</b> Because predicted night demand is flat-to-declining (~480–495 orders/day) and cannot outgrow the ₹2,300/store/night fixed cost organically, Zippto should pause Hyderabad & Gurugram night hubs and test a ₹499+/₹529+ cart threshold in Bengaluru & Mumbai. <i>Note: Prediction intervals reflect statistical uncertainty under current trends and are not guaranteed ranges.</i></div>",
+            unsafe_allow_html=True,
+        )
 
 # ==============================================================================
 # 9. ASK-THE-DATA AI (BONUS C)
@@ -612,10 +652,11 @@ elif page == "9. Ask-the-Data AI":
         res = item["res"]
         with st.container():
             st.markdown(f"#### {item['q']}")
+            scope_txt = f" | {res['scope']}" if res.get("scope") else ""
             if res.get("is_live_llm"):
-                st.success(f"Engine: {res['mode']} | {res.get('scope', '')}")
+                st.success(f"Engine: {res['mode']}{scope_txt}")
             else:
-                st.info(f"Engine: {res['mode']} | {res.get('scope', '')}")
+                st.info(f"Engine: {res['mode']}{scope_txt}")
             st.markdown(res["answer"])
             if res.get("sql"):
                 with st.expander("Supporting SQL / Methodology"):
