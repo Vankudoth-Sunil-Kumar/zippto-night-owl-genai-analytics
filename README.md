@@ -1,14 +1,29 @@
 <div align="center">
 
-# Zippto Night Owl — GenAI Analytics Platform
+# Zippto Night Owl
 
-**Are Late-Night Quick-Commerce Orders Making or Losing Money?**
+**Are Late-Night Quick-Commerce Orders Making or Losing Money? Powered by DuckDB & GenAI.**
 
-*End-to-end financial unit economics, customer-level A/B experimentation, chronological demand forecasting, and AST-validated GenAI analytics built on DuckDB and Streamlit.*
+<p>
+  <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/DuckDB-1.0+-FFF000?style=for-the-badge&logo=duckdb&logoColor=black" alt="DuckDB 1.0+" />
+  <img src="https://img.shields.io/badge/Streamlit-1.35+-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white" alt="Streamlit 1.35+" />
+  <img src="https://img.shields.io/badge/Plotly-5.20+-3F4F75?style=for-the-badge&logo=plotly&logoColor=white" alt="Plotly 5.20+" />
+</p>
+<p>
+  <img src="https://img.shields.io/badge/GenAI-OpenAI_%2B_Fallback-6366F1?style=for-the-badge&logo=openai&logoColor=white" alt="GenAI OpenAI + Fallback" />
+  <img src="https://img.shields.io/badge/SQL_Security-AST_Guarded-0F766E?style=for-the-badge" alt="SQL Security AST Guarded" />
+  <img src="https://img.shields.io/badge/Pytest-20_Tests-0EA5E9?style=for-the-badge&logo=pytest&logoColor=white" alt="Pytest 20 Tests" />
+  <img src="https://img.shields.io/badge/License-MIT-65A30D?style=for-the-badge" alt="License MIT" />
+</p>
 
-<br/>
-
-[**Live Streamlit Dashboard**](https://zippto-night-owl-avvd8tk3ybcnc88anrenh7.streamlit.app/) &nbsp;·&nbsp; [**Full Analytical Report (PDF)**](Zippto_Night_Owl_Report.pdf) &nbsp;·&nbsp; [**CFO Decision Memo (PDF)**](CFO_Executive_Memo.pdf) &nbsp;·&nbsp; [**Data Dictionary**](docs/DATA_DICTIONARY.md) &nbsp;·&nbsp; [**SQL Queries**](sql/business_queries.sql)
+<p>
+  <a href="https://zippto-night-owl-avvd8tk3ybcnc88anrenh7.streamlit.app/">Live Dashboard</a> &nbsp;·&nbsp;
+  <a href="Zippto_Night_Owl_Report.pdf">Full Report (PDF)</a> &nbsp;·&nbsp;
+  <a href="CFO_Executive_Memo.pdf">CFO Memo (PDF)</a> &nbsp;·&nbsp;
+  <a href="docs/DATA_DICTIONARY.md">Data Dictionary</a> &nbsp;·&nbsp;
+  <a href="#8-repository-architecture">Architecture</a>
+</p>
 
 </div>
 
@@ -18,21 +33,14 @@
 > **Executive Verdict — Halt Blanket Free Delivery Immediately.**
 > Night orders (`00:00–03:59 IST`) generate **`+₹45.87/order`** in variable margin, but **`₹2,300/store/night`** in fixed dark-store overhead (`₹70.23/order`) turns them into a **`-₹24.36/order`** net loss (`-₹714,893` across `29,343` post-launch night orders). The Free Delivery experiment lifted orders **`+14.85%`** (`p = 1.66e-10`), then decayed **`-4.26%/week`** to **`-0.03%`** by Week 16 (`p = 0.994`), while destroying **`-₹12.73`** in net contribution margin per assigned user (`p = 7.31e-54`).
 
----
+**Jump to:** [Executive Summary](#2-executive-summary) · [Data Quality](#6-data-quality-and-cleaning-methodology) · [Unit Economics](#10-unit-economics-and-contribution-margin) · [12 Questions](#11-the-12-business-questions-and-analytical-approach) · [Experiment](#12-experiment-analysis) · [Dashboard](#13-dashboard-features) · [Forecast](#14-forecasting-methodology) · [GenAI & Safety](#15-genai--ask-the-data) · [CFO Memo](#18-cfo-recommendations) · [Run Locally](#19-how-to-run-the-project-locally) · [Tests](#21-testing-and-validation)
 
-## Navigation
+<details>
+<summary>Full Table of Contents (25 Sections)</summary>
 
-| Core Analysis | Engineering & AI | Execution & Governance |
-| :--- | :--- | :--- |
-| [1. Project Overview](#1-project-overview) | [7. Technology Stack](#7-technology-stack) | [17. Key Business Findings](#17-key-business-findings) |
-| [2. Executive Summary](#2-executive-summary) | [8. Repository Architecture](#8-repository-architecture) | [18. CFO Recommendations](#18-cfo-recommendations) |
-| [3. Business Problem](#3-business-problem) | [9. Analytical Methodology](#9-analytical-methodology) | [19. Run Locally](#19-how-to-run-the-project-locally) |
-| [4. Project Objectives](#4-project-objectives) | [13. 9-Page Dashboard](#13-dashboard-features) | [20. Dependencies & Env](#20-installation-and-dependencies) |
-| [5. Dataset Overview](#5-dataset-overview) | [14. Demand Forecasting](#14-forecasting-methodology) | [21. Testing & Validation](#21-testing-and-validation) |
-| [6. Data Quality & Cleaning](#6-data-quality-and-cleaning-methodology) | [15. GenAI — Ask the Data](#15-genai--ask-the-data) | [22. Deployment](#22-deployment-instructions) |
-| [10. Unit Economics](#10-unit-economics-and-contribution-margin) | [16. AI Safety & Limits](#16-ai-safety-validation-and-limitations) | [23. Assumptions & Limits](#23-important-assumptions-and-limitations) |
-| [11. 12 Business Questions](#11-the-12-business-questions-and-analytical-approach) | — | [24. Future Improvements](#24-future-improvements) |
-| [12. Experiment Analysis](#12-experiment-analysis) | — | [25. Author & Links](#25-author-and-project-links) |
+1. [Project Overview](#1-project-overview) · 2. [Executive Summary](#2-executive-summary) · 3. [Business Problem](#3-business-problem) · 4. [Project Objectives](#4-project-objectives) · 5. [Dataset Overview](#5-dataset-overview) · 6. [Data Quality and Cleaning Methodology](#6-data-quality-and-cleaning-methodology) · 7. [Technology Stack](#7-technology-stack) · 8. [Repository Architecture](#8-repository-architecture) · 9. [Analytical Methodology](#9-analytical-methodology) · 10. [Unit Economics and Contribution Margin](#10-unit-economics-and-contribution-margin) · 11. [The 12 Business Questions](#11-the-12-business-questions-and-analytical-approach) · 12. [Experiment Analysis](#12-experiment-analysis) · 13. [Dashboard Features](#13-dashboard-features) · 14. [Forecasting Methodology](#14-forecasting-methodology) · 15. [GenAI — Ask the Data](#15-genai--ask-the-data) · 16. [AI Safety, Validation, and Limitations](#16-ai-safety-validation-and-limitations) · 17. [Key Business Findings](#17-key-business-findings) · 18. [CFO Recommendations](#18-cfo-recommendations) · 19. [How to Run Locally](#19-how-to-run-the-project-locally) · 20. [Installation and Dependencies](#20-installation-and-dependencies) · 21. [Testing and Validation](#21-testing-and-validation) · 22. [Deployment Instructions](#22-deployment-instructions) · 23. [Important Assumptions and Limitations](#23-important-assumptions-and-limitations) · 24. [Future Improvements](#24-future-improvements) · 25. [Author and Project Links](#25-author-and-project-links)
+
+</details>
 
 ---
 
@@ -129,23 +137,15 @@ All cleaning rules are implemented in `src/cleaning.py` and audited dynamically 
 ## 8. Repository Architecture
 
 ```mermaid
-flowchart TB
-    subgraph Data["1. Data & Cleaning Layer"]
-        RAW["data/ (CSV & JSON)"] --> ING["src/ingestion.py & src/cleaning.py"]
-        ING --> DB[("zippto.duckdb")]
-    end
-
-    subgraph Analytics["2. Analytical & Statistical Layer"]
-        DB --> SQL["sql/business_queries.sql"]
-        DB --> MODS["src/metrics.py · experiment.py · analytics.py · filters.py"]
-    end
-
-    subgraph Interface["3. Presentation & GenAI Layer"]
-        MODS --> UI["app.py (9-Page Streamlit Dashboard)"]
-        DB --> AST["genai/query_tools.py (AST SQL Validator)"]
-        AST --> GENAI["genai/assistant.py (OpenAI + Fallback)"]
-        GENAI --> UI
-    end
+flowchart LR
+    RAW["data/ (CSV & JSON)"] --> ING["src/ingestion.py & src/cleaning.py"]
+    ING --> DB["zippto.duckdb (DuckDB Warehouse)"]
+    DB --> SQL["sql/business_queries.sql"]
+    DB --> MODS["src/metrics.py, experiment.py, analytics.py, filters.py"]
+    MODS --> UI["app.py (9-Section Streamlit Dashboard)"]
+    DB --> AST["genai/query_tools.py (AST SQL Validator)"]
+    AST --> GENAI["genai/assistant.py (Live LLM + Deterministic Fallback)"]
+    GENAI --> UI
 ```
 
 <details>
