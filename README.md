@@ -54,7 +54,7 @@ Across the 8-week post-launch period (**Weeks 9–16**, `173,726` delivered orde
 | Metric | Night (00:00–03:59 IST) | Day (06:00–23:59 IST) | Combined Total |
 | :--- | :---: | :---: | :---: |
 | **Delivered Orders** | 29,343 (16.89%) | 144,383 (83.11%) | 173,726 |
-| **Net Revenue / Order** | ₹110.87 | ₹136.74 | ₹132.37 |
+| **Net Revenue / Order** | ₹110.87 | ₹136.69 | ₹132.33 |
 | **Variable CM / Order** | +₹45.87 | +₹94.88 | +₹86.60 |
 | **Fixed Night Store Cost / Order** | -₹70.23 (`₹2,060,800` total) | ₹0.00 | -₹11.86 |
 | **Fully Loaded CM / Order** | **-₹24.36** | **+₹94.88** | **+₹74.74** |
@@ -88,7 +88,7 @@ Quick-commerce platforms face structurally different economics between daytime a
 
 ## 5. Dataset Overview
 
-Raw data resides in `data/raw/` (with cost parameters in `data/cost_sheet.json` and business questions in `data/questions.md`) and is ingested into `zippto.duckdb`:
+Raw data resides in `data/` (with cost parameters in `data/cost_sheet.json` and business questions in `data/questions.md`) and is ingested into `zippto.duckdb`:
 
 | Table / Source | Description | Key Identifiers / Scope |
 | :--- | :--- | :--- |
@@ -113,7 +113,7 @@ All cleaning rules are implemented in `src/cleaning.py` and `src/ingestion.py` a
 | **Test Orders** (`is_test = TRUE`) | 917 | Excluded internal QA/test rows before deduplication | 340,249 | 339,332 |
 | **Duplicate `order_id`** (non-test) | 3,685 | Deduplicated using `ROW_NUMBER()` ordered by parsed IST timestamp | 339,332 | 335,647 |
 | **Mixed UTC/IST Timestamps** (`legacy_pos`) | 102,224 | Converted UTC timestamps from `legacy_pos` to IST (`+05:30`) | 102,224 UTC | 102,224 IST |
-| **UTC-to-IST Night-Window Misclassification** | 6,776 | Rows appearing as `00:00–03:59` in UTC shifted to `05:30–09:29 IST` (Day) | 6,776 false-night | Reclassified to Day |
+| **UTC-to-IST Night-Window Misclassification** | 6,715 | Rows appearing as `00:00–03:59` in UTC shifted to `05:30–09:29 IST` (Day) | 6,715 false-night | 0 misclassified orders |
 | **Inconsistent City Spellings** | 13 variants | Normalized casing, whitespace, and aliases into 4 canonical cities (`Bengaluru`, `Mumbai`, `Gurugram`, `Hyderabad`) | 13 variants | 4 canonical cities |
 | **Refund Rows** (`-R` suffix) | 10,005 | Linked `-R` refund records to base `order_id` to compute `refund_amount` and `net_gmv` | 10,005 refund rows | Netted into 316,981 orders |
 | **Cancelled / Non-Delivered Orders** | 8,661 | Excluded cancelled orders (`8,661` of `335,647`) from delivered P&L | 335,647 | 316,981 delivered |
@@ -135,7 +135,7 @@ All cleaning rules are implemented in `src/cleaning.py` and `src/ingestion.py` a
 
 ```mermaid
 flowchart LR
-    RAW["data/raw/ (CSV & JSON)"] --> ING["src/ingestion.py & src/cleaning.py"]
+    RAW["data/ (CSV & JSON)"] --> ING["src/ingestion.py & src/cleaning.py"]
     ING --> DB["zippto.duckdb (DuckDB Warehouse)"]
     DB --> SQL["sql/business_queries.sql"]
     DB --> MODS["src/metrics.py, experiment.py, analytics.py, filters.py"]
@@ -149,9 +149,15 @@ flowchart LR
 zippto-night-owl/
 ├── .streamlit/config.toml        # Dark navy Streamlit theme configuration
 ├── data/
-│   ├── raw/                      # Immutable raw CSV datasets
+│   ├── orders.csv                # Raw order event log (340,249 rows)
+│   ├── customers.csv             # Customer master
+│   ├── riders.csv                # Rider master
+│   ├── stores.csv                # Store master
+│   ├── experiment_assignment.csv # Free Delivery vs. Control assignment
+│   ├── cost_rider_by_hour.csv    # Hourly rider payout schedule
 │   ├── cost_sheet.json           # Rider hourly costs, packaging cost, night store fixed cost
-│   └── questions.md              # Official 12 business questions
+│   ├── questions.md              # Official 12 business questions
+│   └── README.md                 # Dataset notes
 ├── docs/
 │   └── DATA_DICTIONARY.md        # Table and column definitions
 ├── genai/
@@ -194,9 +200,9 @@ zippto-night-owl/
 
 Implemented in `src/metrics.py` (`get_unit_economics_by_band`, `get_city_night_economics`, `simulate_breakeven_scenario`):
 
-- **Net GMV** = `gross_gmv - refund_amount`
-- **Net Revenue** = `0.22 * (gross_gmv - discount_amount) + delivery_fee`
-- **Variable Contribution Margin** = `Net Revenue - Rider Cost - Packaging Cost` (`Packaging Cost = ₹7.00/order`)
+- **Net GMV** = `gmv - refunded_gmv`
+- **Net Revenue** = `0.22 * (net_gmv - discount) + delivery_fee`
+- **Variable Contribution Margin** = `net_revenue - rider_cost - packaging_cost` (`packaging_cost = ₹7.00/order`)
 - **Night Store Operating Cost** = `₹2,300 * active_night_stores * active_nights`
 - **Fully Loaded Contribution Margin** = `Variable Contribution Margin - Night Store Operating Cost`
 
@@ -207,16 +213,16 @@ A dark store kept open during `00:00–03:59 IST` incurs the `₹2,300/night` fi
 
 | City | Night Orders | Variable CM / Order | Fixed Store Cost / Order | Fully Loaded CM / Order | Actual Orders / Store-Night | Break-Even Orders / Store-Night | Break-Even Extra Fee / Order |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Bengaluru** | 11,488 | +₹49.33 | ₹54.02 | **-₹4.69** | 42.55 | 46.63 | +₹4.69 |
-| **Mumbai** | 9,595 | +₹47.74 | ₹60.08 | **-₹12.34** | 38.23 | 48.18 | +₹12.34 |
-| **Gurugram** | 4,063 | +₹38.58 | ₹92.07 | **-₹53.49** | 24.18 | 59.61 | +₹53.49 |
-| **Hyderabad** | 4,197 | +₹39.15 | ₹93.82 | **-₹54.67** | 24.54 | 58.75 | +₹54.67 |
+| **Bengaluru** | 10,070 | +₹46.47 | ₹51.16 | **-₹4.69** | 44.96 | 49.49 | +₹4.69 |
+| **Mumbai** | 8,973 | +₹45.08 | ₹57.42 | **-₹12.34** | 40.06 | 51.02 | +₹12.34 |
+| **Gurugram** | 5,239 | +₹44.85 | ₹98.34 | **-₹53.49** | 23.39 | 51.28 | +₹53.49 |
+| **Hyderabad** | 5,061 | +₹47.12 | ₹101.80 | **-₹54.67** | 22.59 | 48.81 | +₹54.67 |
 
 ---
 
 ## 11. The 12 Business Questions and Analytical Approach
 
-All 12 questions in `data/questions.md` are implemented in `sql/business_queries.sql` and executed dynamically by `get_twelve_questions(con)` on Page 1 of the dashboard:
+All 12 questions in `data/questions.md` are implemented in `sql/business_queries.sql` and executed dynamically by `get_twelve_questions(con)` (`src/analytics.py`) on Page 1 of the dashboard:
 
 | # | Business Question | Analytical Approach | Verified Output |
 | :---: | :--- | :--- | :--- |
@@ -231,7 +237,7 @@ All 12 questions in `data/questions.md` are implemented in `sql/business_queries
 | **Q9** | Refund rate (% of Gross GMV) | `SUM(refund_amount) / SUM(gross_gmv) * 100` | Night `2.72%` vs Day `1.81%` |
 | **Q10** | Duplicate `order_id` rows removed | Count of non-test duplicate rows removed | `3,685` rows |
 | **Q11** | Raw rows with UTC timestamps | Count of `legacy_pos` UTC rows converted to IST | `102,224` rows |
-| **Q12** | Experiment lift per assigned user | Customer-level night orders/user (Free vs Control) | `0.7467` vs `0.6501` (`+14.85%`, `p = 1.66e-10`) |
+| **Q12** | Experiment lift per assigned user | Customer-level night orders/user (Free vs Control) | `0.7467` vs `0.6501` (`+14.86%` rounded SQL; `+14.85%` in `src/experiment.py`, `p = 1.66e-10`) |
 
 ---
 
@@ -244,9 +250,9 @@ Implemented in `src/experiment.py` (`run_experiment_analysis`, `get_dynamic_expe
   - **Sample Ratio Mismatch (SRM):** Chi-square test yields `p = 0.3389` (balanced 50/50 split).
   - **Pre-Launch Placebo Check (Weeks 1–8):** Orders per user differ by `+0.33%` (`p = 0.8257`), confirming pre-treatment balance.
 - **Primary Customer-Level Outcomes (Welch's t-test with Welch-Satterthwaite df & 95% CIs):**
-  - **Conversion Rate:** `21.74%` vs `20.95%` (`+0.78 pp`, `p = 0.0493`).
+  - **Night Conversion Rate:** `21.53%` vs `21.18%` (`+0.35 pp` / `+1.67%`, `p = 0.3773`, not statistically significant).
   - **Night Orders / Assigned User:** `0.7467` vs `0.6501` (`+14.85%`, `p = 1.66e-10`).
-  - **Night AOV:** `₹469.92` vs `₹481.23` (`-2.35%`, `p = 0.0056`).
+  - **Customer Avg Basket (Buyers, ₹):** `₹473.89` vs `₹474.34` (`-₹0.45` / `-0.09%`, `p = 0.8845`, not statistically significant).
   - **Variable Margin / Assigned User:** `₹25.71` vs `₹38.44` (`-₹12.73/user`, `-33.13%`, `p = 7.31e-54`).
   - **Net CM / Assigned User (incl. fixed store cost):** `-₹23.36` vs `-₹10.62` (`-₹12.73/user`, 95% CI `[-₹14.35, -₹11.12]`).
 - **Novelty Decay:** OLS regression of weekly order lift on week number shows a `-4.26%/week` decay (`R² = 0.8145`, `p = 0.00215`), dropping from `+36.57%` in Week 9 to `-0.03%` in Week 16 (`p = 0.994`).
@@ -297,7 +303,7 @@ Implemented across `genai/assistant.py`, `genai/prompts.py`, and `genai/query_to
 `genai/query_tools.py` enforces strict read-only SQL execution before any query touches `zippto.duckdb`:
 - **Native DuckDB AST Parsing:** `validate_readonly_sql()` serializes every query using `json_serialize_sql(?)`, rejecting multiple statements, non-`SELECT`/`WITH`/set-operation root nodes, and syntax errors.
 - **Table & Function Allowlisting:** `_walk_ast()` recursively traverses the AST, blocking all `TABLE_FUNCTION` nodes (preventing `read_csv`, `read_parquet`, `glob`, or system function calls), blocking external catalogs and non-`main` schemas, and restricting `BASE_TABLE` references strictly to `APPROVED_TABLES`: `delivered_orders`, `stores`, `experiment_assignment`, `cost_rider_by_hour`, `customers`, `riders`.
-- **Execution Guardrails:** `run_safe_sql()` enforces a `LIMIT 200` cap and blocks direct file-extension paths.
+- **Execution Guardrails:** `run_safe_sql()` enforces a `LIMIT 100` cap (`genai/query_tools.py` and `genai/assistant.py`) and blocks direct file-extension paths.
 - **Known Limitations:** Live LLM SQL generation can still produce semantic misunderstandings on edge-case phrasing (which is why the SQL is always shown alongside results), and the deterministic fallback covers predefined analytical intents rather than arbitrary ad-hoc schemas.
 
 ---
@@ -305,8 +311,8 @@ Implemented across `genai/assistant.py`, `genai/prompts.py`, and `genai/query_to
 ## 17. Key Business Findings
 
 1. **Night delivery loses money strictly due to fixed store overhead:** Variable margin is positive (`+₹45.87/order`), but `₹2,060,800` in night-store fixed costs (`₹70.23/order`) produces a `-₹24.36/order` fully loaded loss (`-₹714,893` total).
-2. **Losses are concentrated in Hyderabad and Gurugram:** Hyderabad (`-₹54.67/order`) and Gurugram (`-₹53.49/order`) operate at ~24 orders/store-night—less than half their ~59–60 break-even volume—whereas Bengaluru (`-₹4.69/order`) and Mumbai (`-₹12.34/order`) are close to break-even.
-3. **Blanket Free Delivery is value-destructive:** Although it lifted orders `+14.85%`, the lift decayed `-4.26%/week` to `-0.03%` by Week 16, AOV fell `-2.35%`, and Net CM per assigned user dropped by `-₹12.73` (`p = 7.31e-54`).
+2. **Losses are concentrated in Hyderabad and Gurugram:** Hyderabad (`-₹54.67/order`) and Gurugram (`-₹53.49/order`) operate at `~23` orders/store-night (`22.59` and `23.39`)—less than half their `~49–51` break-even volume—whereas Bengaluru (`-₹4.69/order`) and Mumbai (`-₹12.34/order`) are close to break-even.
+3. **Blanket Free Delivery is value-destructive:** Although it lifted orders `+14.85%`, the lift decayed `-4.26%/week` to `-0.03%` by Week 16, conversion (`p = 0.3773`) and buyer basket (`p = 0.8845`) showed no statistically significant lift, and Net CM per assigned user dropped by `-₹12.73` (`p = 7.31e-54`).
 4. **No causal daytime halo exists:** Night-active users place *fewer* daytime orders than day-only users (`3.44` vs `3.97`), an observational association subject to customer self-selection bias.
 
 ---
@@ -316,7 +322,7 @@ Implemented across `genai/assistant.py`, `genai/prompts.py`, and `genai/query_to
 Full details are documented in [CFO_Executive_Memo.pdf](CFO_Executive_Memo.pdf) and [CFO_Executive_Memo.md](CFO_Executive_Memo.md):
 
 1. **Stop blanket Free Delivery immediately** across all four cities.
-2. **Consolidate or pause night operations in Hyderabad and Gurugram**, where `~24` orders/store-night cannot cover `₹2,300/night` fixed costs without unrealistic fee hikes (`+₹53–55/order`).
+2. **Consolidate or pause night operations in Hyderabad and Gurugram**, where `~23` orders/store-night cannot cover `₹2,300/night` fixed costs without unrealistic fee hikes (`+₹53–55/order`).
 3. **Introduce a minimum basket threshold (`₹499+` in Bengaluru, `₹529+` in Mumbai)** or modest delivery fee adjustment (`+₹5` to `+₹15/order`) to close the remaining `-₹4.69` and `-₹12.34` per-order gaps.
 4. **Re-evaluate after a 30-day pilot** tracking fully loaded contribution margin per order and 4-week retention.
 
@@ -376,12 +382,13 @@ Automated verification is implemented in [tests/test_platform.py](tests/test_pla
 - **12 Business Questions:** Executes all 12 queries in `sql/business_queries.sql` against `zippto.duckdb` and asserts non-null results.
 - **Experiment & Forecasting:** Validates SRM, W1–W8 placebo, customer-level Welch CIs, edge cases (empty/zero-variance), and chronological forecast validation metrics.
 - **SQL Security:** Confirms `validate_readonly_sql` blocks `DROP`, `INSERT`, `read_csv`, `read_parquet`, unapproved tables, and multiple statements while permitting approved CTE/SELECT queries.
+- **Verification Scope:** Automated tests verify the deterministic fallback mode and AST SQL validator; live OpenAI API calls (`OPENAI_API_KEY`) require a valid user-supplied key and are not exercised in offline test runs.
 
 ---
 
 ## 22. Deployment Instructions
 
-The application is deployed on **Streamlit Community Cloud** at [https://zippto-night-owl-avvd8tk3ybcnc88anrenh7.streamlit.app/](https://zippto-night-owl-avvd8tk3ybcnc88anrenh7.streamlit.app/).
+A public instance is hosted on **Streamlit Community Cloud** at [https://zippto-night-owl-avvd8tk3ybcnc88anrenh7.streamlit.app/](https://zippto-night-owl-avvd8tk3ybcnc88anrenh7.streamlit.app/) (live browser rendering should be verified directly in your browser after any new push).
 
 To deploy your own instance:
 1. Push the repository (including `data/`, `src/`, `genai/`, `sql/`, `app.py`, `.streamlit/config.toml`, and `requirements.txt`) to GitHub.
